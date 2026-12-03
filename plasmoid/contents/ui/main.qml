@@ -4,7 +4,6 @@
 // Économie : aucune animation. Le panneau n'est redessiné que quand une valeur
 // affichée change vraiment (hystérésis), jamais « à chaque image ». Replié : plus
 // aucune lecture de watts ni de température (l'usage Claude continue, pour les notifs).
-import QtCore
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Shapes
@@ -20,16 +19,40 @@ PlasmoidItem {
     // ───────────── Repli (flèche) ─────────────
     readonly property bool collapsed: Plasmoid.configuration.collapsed
     function toggleCollapsed() {
-        if (collapsed) refresh()      // déplier = actualiser aussi l'usage Claude
+        if (collapsed) refresh(true)  // déplier = actualiser aussi l'usage Claude
         else expanded = false
         Plasmoid.configuration.collapsed = !collapsed
     }
     onCollapsedChanged: if (!collapsed) { ema = -1; lastE = -1 }   // watts : repartir de la mesure fraîche
 
+    // Un seul panneau à la fois : celui de la valeur cliquée (watts, température ou usage Claude).
+    property string panneau: "temps"
+    function ouvrir(p) {
+        if (expanded && panneau === p) { expanded = false; return }
+        panneau = p
+        if (p === "claude") chargerProjets()
+        expanded = true
+    }
+
+    // ───────────── Où part la semaine ─────────────
+    // claude-usage --projets lancé à l'ouverture du panneau seulement (il ne relit que ce qui
+    // s'est ajouté aux conversations). Double-clic sur les anneaux : le détail sur la page Coordination.
+    property var projets: null
+    readonly property string pageCompteur: "http://127.0.0.1:47330/#compteur"
+    function chargerProjets() { projetsSrc.connectSource(cmd + " --projets --json") }
+    function teinte(rgb) {
+        if (!rgb) return Qt.rgba(0.45, 0.45, 0.5, 1)
+        const c = String(rgb).split(",")
+        return Qt.rgba(c[0] / 255, c[1] / 255, c[2] / 255, 1)
+    }
+    function fr1(x) { return Number(x).toLocaleString(Qt.locale(), "f", 1) }
+
     // ───────────── Usage Claude ─────────────
     readonly property string cmd: '"$HOME/.local/bin/claude-usage"'
-    readonly property int minPoll: 10 * 60000
-    readonly property int maxPoll: 30 * 60000
+    // Le script est interrogé toutes les 5 min : c'est lui qui décide s'il faut rappeler l'API
+    // (5 à 15 min sans chiffre des fenêtres Claude, 1 min après un clic). Entre deux, guetter()
+    // voit les chiffres des fenêtres. Sans lecture directe, pas de guet : toutes les minutes.
+    readonly property int pollMs: xhrOk ? 5 * 60000 : 60000
 
     property int session: -1
     property int week: -1
@@ -37,23 +60,50 @@ PlasmoidItem {
     property real weekReset: 0
     property real updated: 0
     property bool stale: false
+    property bool vieux: false       // le chiffre a plus de 30 min
     property string error: ""
-    property int failures: 0
     property real lastRun: 0
 
+    // K30/OP5b : tant que l'usage est bas, deux petits anneaux serrés, sans chiffres.
+    readonly property bool usageBas: session < 70 && week < 80
+
     function pct(v) { return v < 0 ? "– %" : v + " %" }
+    function nombre(v) { return v < 0 ? "–" : String(v) }
     function hour(t) { return new Date(t * 1000).toLocaleTimeString(Qt.locale(), "HH:mm") }
     function day(t) { return new Date(t * 1000).toLocaleString(Qt.locale(), "dddd d MMM 'à' HH:mm") }
+    function age(t, maintenant) {
+        const s = maintenant / 1000 - t
+        return s < 90 ? "à l'instant"
+             : s < 5400 ? "il y a " + Math.round(s / 60) + " min"
+             : s < 172800 ? "il y a " + Math.round(s / 3600) + " h"
+             : "il y a " + Math.floor(s / 86400) + " j"
+    }
+    function vieillir() { vieux = updated > 0 && Date.now() / 1000 - updated > 1800 }
 
-    function refresh() {
+    function refresh(clic) {
+        peindreHorloge()
         lastRun = Date.now()
-        exec.connectSource(cmd)
+        exec.connectSource(cmd + (clic ? " --frais" : ""))
     }
 
-    function handle(out) {
+    // Les fenêtres Claude déposent leurs chiffres dans un petit fichier. On le relit toutes les
+    // 15 s (lecture directe, aucun programme lancé) et le script n'est lancé que s'il a bougé.
+    property string feed: ""
+    property real feedVu: 0
+    property int tours: 0
+    function guetter() {
+        vieillir()
+        if (!feed || ++tours % 5) return
+        readFile(feed, txt => {
+            let t = 0
+            try { t = JSON.parse(txt).t } catch (e) {}
+            if (t > updated && t !== feedVu) { feedVu = t; refresh() }
+        })
+    }
+
+    function handle(out, cache) {
         let d
         try { d = JSON.parse(out) } catch (e) { d = { ok: false, e: "script claude-usage introuvable" } }
-        const changed = d.s !== undefined && (d.s !== session || d.w !== week)
         if (d.s !== undefined) {
             session = d.s; week = d.w
             sessionReset = d.sr; weekReset = d.wr
@@ -61,15 +111,20 @@ PlasmoidItem {
         }
         stale = !d.ok
         error = d.e || ""
-        failures = d.ok ? 0 : failures + 1
-        // Un seul nouvel essai rapide (ex. Wi-Fi pas encore prêt au réveil), mais jamais après
-        // un refus « trop de requêtes » (d.rl) : là, on attend l'interrogation suivante.
-        if (failures === 1 && !d.rl) retry.restart()
-
-        // Interrogation adaptative : 10 min quand l'usage bouge (ou juste après un refus),
-        // puis 20, puis 30 min.
-        poll.interval = changed || (d.rl && failures === 1) ? minPoll : Math.min(poll.interval * 2, maxPoll)
+        if (d.f) feed = d.f
+        vieillir()
+        if (cache) return   // dernier chiffre connu, affiché au démarrage avant la vraie réponse
         poll.restart()
+
+        // Après un échec, le script dit dans combien de secondes il réessaiera (20 s sans réseau,
+        // 5 min après « trop de requêtes », le double à chaque échec de suite) : on revient à ce
+        // moment-là, sauf si l'interrogation normale tombe avant.
+        if (!d.ok && d.n > 0 && d.n * 1000 < poll.interval) {
+            retry.interval = (d.n + 2) * 1000
+            retry.restart()
+        } else {
+            retry.stop()
+        }
 
         // Une seule minuterie, calée sur la prochaine réinitialisation : notif à l'heure pile.
         const now = Date.now() / 1000
@@ -96,6 +151,8 @@ PlasmoidItem {
     property real ema: -1
     property real watts: -1          // valeur affichée
     property string powerSource: ""  // "psys" | "battery" | "ac"
+    property real wattsPeak: -1
+    property real wattsPeakAt: 0
 
     function fmtW(w) {
         if (w < 0) return "– W"
@@ -104,6 +161,7 @@ PlasmoidItem {
 
     function push(w) {
         ema = ema < 0 ? w : ema + 0.5 * (w - ema)
+        if (ema > wattsPeak) { wattsPeak = ema; wattsPeakAt = Date.now() }
         // Hystérésis : on ne change l'affichage (donc on ne redessine) que si l'écart se voit.
         if (watts < 0 || Math.abs(ema - watts) >= (ema < 10 ? 0.2 : 1)) watts = ema
     }
@@ -163,11 +221,78 @@ PlasmoidItem {
         }
     }
 
+    // ───────────── Détail des watts (panneau ouvert seulement) ─────────────
+    // watts-detail (Rust, ~/.local/src/glime-demons) : compteurs d'énergie de la puce,
+    // temps processeur par appli (cgroups) et temps de carte graphique (fdinfo).
+    readonly property string detailCmd: '"$HOME/.local/bin/watts-detail"'
+    property var detail: null
+    property real detailAt: 0
+
+    function fmtPart(w) {
+        if (w === null || w === undefined || w < 0) return "– W"
+        if (w < 0.05) return "< 0,1 W"
+        return (w < 10 ? w.toLocaleString(Qt.locale(), 'f', 1) : Math.round(w).toString()) + " W"
+    }
+    function fmtPct(v) {
+        if (v < 0.05) return "0 %"
+        return (v < 10 ? v.toLocaleString(Qt.locale(), 'f', 1) : Math.round(v).toString()) + " %"
+    }
+    function duree(h) {
+        const min = Math.round(h * 60)
+        return min < 60 ? min + " min" : Math.floor(min / 60) + " h " + String(min % 60).padStart(2, "0")
+    }
+
+    readonly property bool puceDetaillee: !!detail && detail.core !== null && detail.uncore !== null
+    readonly property var parts: {
+        const d = detail
+        if (!d) return []
+        const r = []
+        // La mémoire a son propre compteur, hors de la puce.
+        const dram = d.dram || 0
+        if (puceDetaillee && d.pkg !== null) {
+            r.push({ label: "Processeur", w: d.core })
+            r.push({ label: "Carte graphique", w: d.uncore })
+            r.push({ label: "Reste de la puce", w: Math.max(0, d.pkg - d.core - d.uncore) })
+        } else if (d.pkg !== null) {
+            r.push({ label: "Puce", w: d.pkg })
+        }
+        if (d.dram !== null) r.push({ label: "Mémoire", w: dram })
+        if (d.psys !== null && d.pkg !== null) r.push({ label: "Écran, Wi-Fi, SSD…", w: Math.max(0, d.psys - d.pkg - dram) })
+        return r
+    }
+
+    readonly property var cellules: {
+        const c = []
+        for (const a of (detail ? detail.applis : [])) {
+            c.push({ t: a.n + (a.k > 1 ? " ×" + a.k : ""), nom: true })
+            c.push({ t: fmtPct(a.cpu), nom: false })
+            c.push({ t: a.gpu > 0 ? fmtPct(a.gpu) : "–", nom: false })
+            c.push({ t: "≈ " + fmtPart(a.w), nom: false })
+        }
+        return c
+    }
+
+    readonly property string batterieTexte: {
+        const b = detail ? detail.bat : null
+        if (!b) return ""
+        const modes = { Long_Life: "mode conservation", Standard: "mode normal", Fast: "mode rapide" }
+        let t = "Batterie : " + b.pct + " % · "
+        if (b.etat === "Discharging")
+            t += "sur batterie" + (b.heures !== null ? ", reste ≈ " + duree(b.heures) : "")
+        else if (b.etat === "Charging")
+            t += "en charge" + (b.heures !== null ? ", pleine dans ≈ " + duree(b.heures) : "")
+        else if (b.etat === "Full")
+            t += "pleine"
+        else
+            t += b.secteur ? "sur secteur, ne charge pas" : "ne charge pas"
+        return t + (modes[b.mode] ? " (" + modes[b.mode] + ")" : "")
+    }
+
     // ───────────── Températures ─────────────
     // Lues seulement si les valeurs sont dépliées, ou si le tableau de bord est ouvert.
     Temps {
         id: temps
-        open: root.expanded
+        open: root.expanded && root.panneau === "temps"
         active: !root.collapsed || root.expanded
     }
 
@@ -182,10 +307,51 @@ PlasmoidItem {
              : v >= 50 ? "#ffcc1a"
              : "#9a2ee0"
     }
-    readonly property color wattColor: watts < 0 ? dim
+    // Barre : violet du milieu du dégradé des icônes.
+    readonly property color violet: "#7c42ff"
+    // Processeur : violet jusqu'à 60 °C, jaune au-dessus, rouge au-dessus de 73 °C.
+    function chaleur(v) {
+        return v < 0 ? dim
+             : v > 73 ? Kirigami.Theme.negativeTextColor
+             : v > 60 ? Kirigami.Theme.neutralTextColor
+             : violet
+    }
+    // Les logos (éclair, thermomètre) gardent le vert / jaune / rouge ; les textes restent violets.
+    readonly property color eclair: watts < 0 ? dim
         : watts >= 18 ? Kirigami.Theme.negativeTextColor
         : watts >= 8 ? Kirigami.Theme.neutralTextColor
         : Kirigami.Theme.positiveTextColor
+    function thermometre(v) {
+        return v < 0 ? dim
+             : v > 73 ? Kirigami.Theme.negativeTextColor
+             : v > 60 ? Kirigami.Theme.neutralTextColor
+             : Kirigami.Theme.positiveTextColor
+    }
+
+    // Horloge de KDE (compilée, sans réglage de couleur) : on repeint ses textes dans la
+    // barre, comme Panel Colorizer, mais sans minuterie ni processus. Le calendrier qui
+    // s'ouvre au clic est une autre fenêtre : il garde ses couleurs.
+    readonly property Item grille: {
+        let p = root.parent
+        while (p && !(p instanceof GridLayout)) p = p.parent
+        return p
+    }
+    function peindreHorloge() {
+        if (!grille) return
+        for (let i = 0; i < grille.children.length; i++) {
+            const c = grille.children[i]
+            if (c.applet?.plasmoid?.pluginName === "org.kde.plasma.digitalclock") peindre(c)
+        }
+    }
+    function peindre(item) {
+        for (let i = 0; i < item.children.length; i++) {
+            const c = item.children[i]
+            if (c instanceof Text) c.color = violet
+            peindre(c)
+        }
+    }
+    Connections { target: root.grille; function onChildrenChanged() { horlogeTimer.restart() } }
+    Timer { id: horlogeTimer; interval: 2000; onTriggered: root.peindreHorloge() }
     function heat(v, warn, hot) {
         return v < 0 ? dim
              : v >= hot ? Kirigami.Theme.negativeTextColor
@@ -195,80 +361,48 @@ PlasmoidItem {
     // Dans le tableau, un chiffre normal reste en couleur de texte ; seul le chaud se colore.
     function textHeat(v, warn, hot) { return v < 0 ? dim : v >= warn ? heat(v, warn, hot) : Kirigami.Theme.textColor }
 
-    readonly property string details:
-        "Session (5 h) : " + pct(session) + (sessionReset ? ", réinitialisée à " + hour(sessionReset) : "")
-        + "\nSemaine : " + pct(week) + (weekReset ? ", réinitialisée " + day(weekReset) : "")
-        + "\n" + (error ? "Erreur : " + error : updated ? "Mis à jour à " + hour(updated) : "")
-        + (collapsed ? ""
-           : "\nWatts : " + (powerSource === "psys" ? "capteur psys (toute la machine)"
-                            : powerSource === "battery" ? "batterie (conso totale)"
-                            : "sur secteur, capteur psys non autorisé")
-             + "\nProcesseur : " + temps.fmt(temps.shown)
-             + (temps.peak >= 0 ? " (pic " + temps.fmt(temps.peak) + " à " + temps.hour(temps.peakAt) + ")" : ""))
-        + "\nClic : actualiser l'usage Claude"
-        + (collapsed ? "" : "\nClic sur la température : tableau de bord des capteurs")
-        + "\nFlèche : " + (collapsed ? "afficher (et actualiser)" : "cacher") + " l'usage, les watts et la température"
+    // ───────────── Capot fermé = écran éteint seulement ─────────────
+    readonly property string capotCmd: '"$HOME/.local/bin/capot-ecran"'
+    property bool capotEcran: false
+    property bool capotOccupe: false
+    function basculerCapot() {
+        if (capotOccupe) return
+        capotOccupe = true
+        capot.connectSource(capotCmd + (capotEcran ? " off" : " on") + "; " + capotCmd + " etat")
+    }
 
-    // ───────────── Fenêtres Claude ouvertes (une pastille par fenêtre) ─────────────
-    // Lit toutes les 2 s les petits fichiers d'état écrits par le menu Claude
-    // (claude-launcher-kde) et ne change l'affichage que si quelque chose a changé.
-    function localPath(loc) { return StandardPaths.writableLocation(loc).toString().replace(/^file:\/\//, "") }
-    readonly property string claudeRun: localPath(StandardPaths.RuntimeLocation) + "/claude-couleurs/"
-    readonly property string claudeColors: localPath(StandardPaths.GenericConfigLocation) + "/claude-window/couleurs"
-    property var claudePalette: []   // [{nom, hex}] dans l'ordre d'attribution
-    property var claudes: []         // fenêtres ouvertes : {nom, hex, pid, titre, etat}
-    property string claudesKey: ""
-    function readSmall(path, cb) {
-        const x = new XMLHttpRequest()
-        x.onreadystatechange = () => { if (x.readyState === XMLHttpRequest.DONE) cb(x.status === 200 ? x.responseText : "") }
-        x.open("GET", "file://" + path)
-        x.send()
-    }
-    function scanClaudes() {
-        if (!claudePalette.length) {
-            readSmall(claudeColors, t => {
-                claudePalette = t.split("\n").filter(l => l.trim()).map(l => {
-                    const [nom, rgb] = l.trim().split(/\s+/)
-                    const c = rgb.split(",").map(Number)
-                    return { nom: nom, hex: "#" + c.map(v => v.toString(16).padStart(2, "0")).join("") }
-                })
-            })
-            return
-        }
-        const found = []
-        let pending = claudePalette.length
-        const done = () => {
-            if (--pending > 0) return
-            const order = claudePalette.map(c => c.nom)
-            found.sort((a, b) => order.indexOf(a.nom) - order.indexOf(b.nom))
-            const key = JSON.stringify(found)
-            if (key !== claudesKey) { claudesKey = key; claudes = found }
-        }
-        for (const c of claudePalette) {
-            readSmall(claudeRun + c.nom, pidText => {
-                const pid = pidText.trim()
-                if (!pid) return done()
-                readSmall("/proc/" + pid + "/cmdline", cmd => {
-                    if (cmd.indexOf("claude-code-" + c.nom) < 0) return done()
-                    readSmall(claudeRun + c.nom + ".titre", titre => readSmall(claudeRun + c.nom + ".etat", etat => {
-                        found.push({ nom: c.nom, hex: c.hex, pid: pid, titre: titre.trim() || "Claude Code", etat: etat.trim() })
-                        done()
-                    }))
-                })
-            })
-        }
-    }
-    function claudeState(e) {
-        return e === "travail" ? "Claude travaille"
-             : e === "fini" ? "Claude a fini : à toi"
-             : e === "attente" ? "Claude attend ton accord"
-             : "Menu ou en attente"
-    }
+    // ───────────── Bulles d'aide : une par élément, pas de bulle commune ─────────────
+    // L'âge du chiffre est recalculé à l'ouverture de chaque bulle (bulleVue).
+    property real bulleVue: 0
+    readonly property string majTexte: (updated ? "Relevé " + age(updated, bulleVue) : "")
+        + (error ? (updated ? " · " : "Erreur : ") + error : "")
+    readonly property string bulleWatts:
+        (powerSource === "psys" ? "Capteur psys (toute la machine)"
+         : powerSource === "battery" ? "Batterie (conso totale)"
+         : "Sur secteur, capteur psys non autorisé")
+        + (wattsPeak >= 0 ? "\nPic : " + fmtW(wattsPeak) + " à " + temps.hour(wattsPeakAt) : "")
+        + "\nClic : ce qui consomme"
+    readonly property string bulleTemps:
+        (temps.peak >= 0 ? "Pic : " + temps.fmt(temps.peak) + " à " + temps.hour(temps.peakAt) + "\n" : "")
+        + "Clic : tableau de bord des capteurs"
+    readonly property string bulleSession:
+        (sessionReset ? "Réinitialisée à " + hour(sessionReset) + "\n" : "") + (majTexte ? majTexte + "\n" : "")
+        + "Clic : actualiser l'usage Claude"
+    readonly property string bulleSemaine:
+        (weekReset ? "Réinitialisée " + day(weekReset) + "\n" : "") + (majTexte ? majTexte + "\n" : "")
+        + "Clic : actualiser l'usage Claude"
+    readonly property string bulleCapot: capotEcran
+        ? "Capot fermé : le PC reste allumé, écran éteint.\nClic : remettre la mise en veille"
+        : "Capot fermé : le PC se met en veille.\nClic : garder le PC allumé, écran éteint seulement"
+    readonly property string bulleFleche: collapsed
+        ? "Session (5 h) : " + pct(session) + "\nSemaine : " + pct(week) + (majTexte ? "\n" + majTexte : "")
+          + "\nClic : afficher (et actualiser) l'usage, les watts, la température et le capot"
+        : "Clic : cacher l'usage, les watts, la température et le capot"
 
     preferredRepresentation: compactRepresentation
     Plasmoid.icon: "chronometer"
-    toolTipMainText: "Usage Claude"
-    toolTipSubText: details
+    toolTipMainText: ""
+    toolTipSubText: ""
     toolTipTextFormat: Text.PlainText
 
     // Anneau de progression (dessiné une fois, redessiné seulement si la valeur change).
@@ -307,9 +441,11 @@ PlasmoidItem {
             anchors.centerIn: parent
             text: g.label
             color: g.labelColor
-            font.pixelSize: Math.max(7, Math.round(g.width * 0.4))
+            font.pixelSize: Math.max(7, Math.round(g.width * g.taille))
             font.weight: Font.Bold
+            font.features: ({ "tnum": 1 })
         }
+        property real taille: 0.4
     }
 
     component Bolt: Shape {
@@ -342,7 +478,8 @@ PlasmoidItem {
         Layout.preferredWidth: Layout.minimumWidth
         Layout.maximumWidth: Layout.minimumWidth
         Layout.fillHeight: true
-        onClicked: root.refresh()
+        onClicked: { root.refresh(true); root.ouvrir("claude") }
+        onDoubleClicked: { root.expanded = false; Qt.openUrlExternally(root.pageCompteur) }
 
         // Les watts et la température changent souvent : largeur réservée au plus juste
         // (« 8,8 W » ou « 88 W », « 88 °C »), pour que la barre ne bouge pas à chaque mesure.
@@ -365,93 +502,36 @@ PlasmoidItem {
             height: parent.height
             spacing: Kirigami.Units.largeSpacing + Kirigami.Units.smallSpacing  // même écart qu'entre les icônes de la barre
 
-            // Pastilles des fenêtres Claude (toujours visibles, même replié).
-            // Pleine = à toi de jouer, anneau = Claude travaille, « ! » = attend ton accord.
-            // Clic : met la fenêtre au premier plan.
-            RowLayout {
-                visible: root.claudes.length > 0
-                spacing: Math.round(Kirigami.Units.smallSpacing / 2)
-                Repeater {
-                    model: root.claudes
-                    delegate: MouseArea {
-                        id: dot
-                        required property var modelData
-                        Layout.fillHeight: true
-                        Layout.preferredWidth: Math.round(compact.ring * 0.6)
-                        onClicked: claudeExec.connectSource('"$HOME/.local/bin/claude-focus" ' + modelData.pid)
-                        PlasmaCore.ToolTipArea {
-                            anchors.fill: parent
-                            mainText: dot.modelData.titre
-                            subText: root.claudeState(dot.modelData.etat) + "\nClic : afficher la fenêtre"
-                        }
-                        Rectangle {
-                            anchors.centerIn: parent
-                            width: Math.round(compact.ring * 0.5)
-                            height: width
-                            radius: width / 2
-                            readonly property bool working: dot.modelData.etat === "travail"
-                            color: working ? "transparent" : dot.modelData.hex
-                            border.color: dot.modelData.hex
-                            border.width: working ? Math.max(2, Math.round(width / 5)) : 0
-                            opacity: dot.modelData.etat === "" ? 0.45 : 1
-                            Text {
-                                anchors.centerIn: parent
-                                visible: dot.modelData.etat === "attente"
-                                text: "!"
-                                color: "#000000"
-                                font.weight: Font.Black
-                                font.pixelSize: Math.round(parent.width * 0.8)
-                            }
-                        }
+            // Watts et température : leur clic ouvre leur panneau (pas l'actualisation Claude).
+            MouseArea {
+                visible: compact.unfolded
+                Layout.fillHeight: true
+                Layout.preferredWidth: wRow.implicitWidth
+                onClicked: root.ouvrir("watts")
+                Bulle { mainText: "Consommation : " + root.fmtW(root.watts); subText: root.bulleWatts }
+                RowLayout {
+                    id: wRow
+                    anchors.centerIn: parent
+                    spacing: Math.round(Kirigami.Units.smallSpacing / 2)
+                    Bolt {
+                        Layout.preferredWidth: Math.round(compact.ring * 0.55)
+                        Layout.preferredHeight: Math.round(compact.ring * 0.85)
+                        color: root.eclair
+                    }
+                    Value {
+                        px: compact.px; text: root.fmtW(root.watts)
+                        Layout.preferredWidth: Math.ceil(Math.max(mW1.advanceWidth, mW2.advanceWidth))
+                        color: root.eclair
                     }
                 }
             }
 
-            RowLayout {
-                visible: compact.unfolded
-                spacing: Kirigami.Units.smallSpacing
-                opacity: root.stale ? 0.55 : 1
-                Ring {
-                    Layout.preferredWidth: compact.ring; Layout.preferredHeight: compact.ring
-                    value: root.session; label: "5h"
-                    color: root.level(root.session); trackColor: root.track; labelColor: Kirigami.Theme.textColor
-                }
-                Value { px: compact.px; text: root.pct(root.session) }
-            }
-
-            RowLayout {
-                visible: compact.unfolded
-                spacing: Kirigami.Units.smallSpacing
-                opacity: root.stale ? 0.55 : 1
-                Ring {
-                    Layout.preferredWidth: compact.ring; Layout.preferredHeight: compact.ring
-                    value: root.week; label: "7j"
-                    color: root.level(root.week); trackColor: root.track; labelColor: Kirigami.Theme.textColor
-                }
-                Value { px: compact.px; text: root.pct(root.week) }
-            }
-
-            RowLayout {
-                visible: compact.unfolded
-                spacing: Math.round(Kirigami.Units.smallSpacing / 2)
-                Bolt {
-                    Layout.preferredWidth: Math.round(compact.ring * 0.55)
-                    Layout.preferredHeight: Math.round(compact.ring * 0.85)
-                    color: root.wattColor
-                }
-                Value {
-                    px: compact.px; text: root.fmtW(root.watts)
-                    Layout.preferredWidth: Math.ceil(Math.max(mW1.advanceWidth, mW2.advanceWidth))
-                    color: root.watts < 0 ? root.dim : Kirigami.Theme.textColor
-                }
-            }
-
-            // Température : son clic ouvre le tableau de bord (pas l'actualisation Claude).
             MouseArea {
                 visible: compact.unfolded
                 Layout.fillHeight: true
                 Layout.preferredWidth: tRow.implicitWidth
-                onClicked: root.expanded = !root.expanded
+                onClicked: root.ouvrir("temps")
+                Bulle { mainText: "Processeur : " + temps.fmt(temps.shown); subText: root.bulleTemps }
                 RowLayout {
                     id: tRow
                     anchors.centerIn: parent
@@ -460,15 +540,93 @@ PlasmoidItem {
                         Layout.preferredWidth: Math.round(compact.ring * 0.5)
                         Layout.preferredHeight: Math.round(compact.ring * 0.9)
                         value: temps.shown
-                        color: root.heat(temps.shown, 70, 90)
+                        color: root.thermometre(temps.shown)
                         trackColor: root.track
                     }
                     Value {
                         px: compact.px
                         text: temps.fmt(temps.shown)
                         Layout.preferredWidth: Math.max(Math.ceil(mT.advanceWidth), implicitWidth)
-                        color: temps.shown < 0 ? root.dim : Kirigami.Theme.textColor
+                        color: root.chaleur(temps.shown)
                     }
+                }
+            }
+
+            // 5 h et 7 j : leur clic tombe sur le clic général (actualiser l'usage Claude).
+            RowLayout {
+                id: usage
+                visible: compact.unfolded
+                Layout.fillHeight: true
+                spacing: root.usageBas ? Math.round(Kirigami.Units.smallSpacing / 2) : row.spacing
+
+                Item {
+                    Layout.fillHeight: true
+                    Layout.preferredWidth: sRow.implicitWidth
+                    Bulle { mainText: "Session (5 h) : " + root.pct(root.session); subText: root.bulleSession }
+                    RowLayout {
+                        id: sRow
+                        anchors.centerIn: parent
+                        spacing: Kirigami.Units.smallSpacing
+                        opacity: root.stale && root.vieux ? 0.55 : 1
+                        Ring {
+                            Layout.preferredWidth: compact.ring
+                            Layout.preferredHeight: Layout.preferredWidth
+                            value: root.session; label: root.usageBas ? root.nombre(root.session) : "5h"
+                            taille: root.usageBas ? 0.48 : 0.4
+                            color: root.level(root.session); trackColor: root.track; labelColor: Kirigami.Theme.textColor
+                        }
+                        Value { visible: !root.usageBas; px: compact.px; text: root.pct(root.session); color: root.session < 0 ? root.dim : root.violet }
+                    }
+                }
+
+                Item {
+                    Layout.fillHeight: true
+                    Layout.preferredWidth: sem.implicitWidth
+                    Bulle { mainText: "Semaine : " + root.pct(root.week); subText: root.bulleSemaine }
+                    RowLayout {
+                        id: sem
+                        anchors.centerIn: parent
+                        spacing: Kirigami.Units.smallSpacing
+                        opacity: root.stale && root.vieux ? 0.55 : 1
+                        Ring {
+                            Layout.preferredWidth: compact.ring
+                            Layout.preferredHeight: Layout.preferredWidth
+                            value: root.week; label: root.usageBas ? root.nombre(root.week) : "7j"
+                            taille: root.usageBas ? 0.48 : 0.4
+                            color: root.level(root.week); trackColor: root.track; labelColor: Kirigami.Theme.textColor
+                        }
+                        Value { visible: !root.usageBas; px: compact.px; text: root.pct(root.week); color: root.week < 0 ? root.dim : root.violet }
+                    }
+                }
+            }
+
+            // Capot fermé = écran éteint seulement. Allumé : pastille violette pleine.
+            MouseArea {
+                visible: compact.unfolded
+                Layout.fillHeight: true
+                Layout.preferredWidth: compact.ring
+                onClicked: root.basculerCapot()
+                Bulle {
+                    mainText: "Capot fermé : " + (root.capotEcran ? "écran éteint seulement" : "mise en veille")
+                    subText: root.bulleCapot
+                }
+                Rectangle {
+                    anchors.centerIn: parent
+                    visible: root.capotEcran
+                    width: compact.ring
+                    height: width
+                    radius: Math.round(width * 0.24)
+                    color: "#61008a"
+                }
+                Image {
+                    anchors.centerIn: parent
+                    width: Math.round(compact.ring * (root.capotEcran ? 0.78 : 0.95))
+                    height: width
+                    sourceSize: Qt.size(96, 96)
+                    smooth: true
+                    mipmap: true
+                    source: root.capotEcran ? "../icons/portable-barre-blanc.svg" : "../icons/portable-barre.png"
+                    opacity: root.capotOccupe ? 0.5 : 1
                 }
             }
 
@@ -478,6 +636,7 @@ PlasmoidItem {
                 Layout.fillHeight: true
                 Layout.preferredWidth: Kirigami.Units.iconSizes.small
                 onClicked: root.toggleCollapsed()
+                Bulle { mainText: "Usage Claude"; subText: root.bulleFleche }
                 Kirigami.Icon {
                     anchors.centerIn: parent
                     width: Kirigami.Units.iconSizes.small
@@ -486,6 +645,12 @@ PlasmoidItem {
                 }
             }
         }
+    }
+
+    component Bulle: PlasmaCore.ToolTipArea {
+        anchors.fill: parent
+        textFormat: Text.PlainText
+        onAboutToShow: root.bulleVue = Date.now()
     }
 
     // ───────────── Tableau de bord des températures ─────────────
@@ -533,16 +698,137 @@ PlasmoidItem {
         }
     }
 
+    component Ligne: RowLayout {
+        id: lg
+        property string label
+        property string valeur
+        spacing: Kirigami.Units.smallSpacing
+        Layout.fillWidth: true
+        Layout.preferredWidth: 1
+        PlasmaComponents.Label { text: lg.label; Layout.fillWidth: true; elide: Text.ElideRight }
+        Num { text: lg.valeur }
+    }
+
     fullRepresentation: Item {
         readonly property int m: Kirigami.Units.largeSpacing
         Layout.minimumWidth: Kirigami.Units.gridUnit * 20
         Layout.preferredWidth: Layout.minimumWidth
-        Layout.minimumHeight: col.implicitHeight + 2 * m
+        Layout.minimumHeight: (root.panneau === "watts" ? colW : root.panneau === "claude" ? colC : col).implicitHeight + 2 * m
         Layout.preferredHeight: Layout.minimumHeight
         Layout.maximumHeight: Layout.minimumHeight
 
         ColumnLayout {
+            id: colW
+            visible: root.panneau === "watts"
+            anchors.fill: parent
+            anchors.margins: parent.m
+            spacing: Kirigami.Units.largeSpacing
+
+            RowLayout {
+                spacing: Kirigami.Units.largeSpacing
+                Layout.fillWidth: true
+                Bolt {
+                    Layout.preferredWidth: Math.round(Kirigami.Units.gridUnit * 1.25)
+                    Layout.preferredHeight: Kirigami.Units.gridUnit * 2
+                    color: root.eclair
+                }
+                Num {
+                    text: root.fmtW(root.watts)
+                    font.pixelSize: Kirigami.Units.gridUnit * 2
+                    color: root.eclair
+                }
+                ColumnLayout {
+                    spacing: 0
+                    Layout.fillWidth: true
+                    Kirigami.Heading { level: 4; text: root.powerSource === "battery" ? "Batterie (conso totale)" : "Toute la machine" }
+                    PlasmaComponents.Label {
+                        text: root.wattsPeak >= 0 ? "Pic : " + root.fmtW(root.wattsPeak) + " à " + temps.hour(root.wattsPeakAt) : ""
+                        opacity: root.secondary
+                    }
+                }
+            }
+
+            ColumnLayout {
+                visible: root.parts.length > 0
+                spacing: Kirigami.Units.smallSpacing
+                Layout.fillWidth: true
+                Kirigami.Heading { level: 5; text: "Où partent les watts" }
+                GridLayout {
+                    columns: 2
+                    columnSpacing: Kirigami.Units.gridUnit
+                    rowSpacing: Kirigami.Units.smallSpacing
+                    Layout.fillWidth: true
+                    Repeater {
+                        model: root.parts
+                        Ligne { required property var modelData; label: modelData.label; valeur: root.fmtPart(modelData.w) }
+                    }
+                }
+                PlasmaComponents.Label {
+                    visible: !root.puceDetaillee
+                    text: "Détail de la puce : lancer une fois « pkexec sh ~/.local/src/glime-demons/installer-rapl-detail.sh »."
+                    opacity: root.secondary
+                    font: Kirigami.Theme.smallFont
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                }
+            }
+
+            ColumnLayout {
+                visible: !!root.detail && root.detail.applis.length > 0
+                spacing: Kirigami.Units.smallSpacing
+                Layout.fillWidth: true
+                Kirigami.Heading { level: 5; text: "Ce qui consomme le plus" }
+                GridLayout {
+                    columns: 4
+                    columnSpacing: Kirigami.Units.gridUnit
+                    rowSpacing: Kirigami.Units.smallSpacing
+                    Layout.fillWidth: true
+                    PlasmaComponents.Label { text: "Appli"; opacity: root.secondary; font: Kirigami.Theme.smallFont; Layout.fillWidth: true }
+                    PlasmaComponents.Label { text: "Processeur"; opacity: root.secondary; font: Kirigami.Theme.smallFont; Layout.alignment: Qt.AlignRight }
+                    PlasmaComponents.Label { text: "Graphique"; opacity: root.secondary; font: Kirigami.Theme.smallFont; Layout.alignment: Qt.AlignRight }
+                    PlasmaComponents.Label { text: "Watts"; opacity: root.secondary; font: Kirigami.Theme.smallFont; Layout.alignment: Qt.AlignRight }
+                    Repeater {
+                        model: root.cellules
+                        delegate: PlasmaComponents.Label {
+                            required property var modelData
+                            text: modelData.t
+                            font.weight: modelData.nom ? Font.Normal : Font.DemiBold
+                            font.features: ({ "tnum": 1 })
+                            horizontalAlignment: modelData.nom ? Text.AlignLeft : Text.AlignRight
+                            elide: Text.ElideRight
+                            Layout.fillWidth: modelData.nom
+                            Layout.alignment: modelData.nom ? Qt.AlignLeft : Qt.AlignRight
+                        }
+                    }
+                }
+                PlasmaComponents.Label {
+                    text: "Watts estimés : part du temps processeur × watts "
+                        + (root.puceDetaillee ? "des cœurs, part du temps graphique × watts de la partie graphique." : "de la puce.")
+                    opacity: root.secondary
+                    font: Kirigami.Theme.smallFont
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                }
+            }
+
+            PlasmaComponents.Label {
+                visible: text !== ""
+                text: root.batterieTexte
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+            }
+
+            PlasmaComponents.Label {
+                text: root.detailAt ? "Actualisé à " + temps.hour(root.detailAt, true) + " · toutes les 2 s" : "Mesure en cours…"
+                opacity: root.secondary
+                font: Kirigami.Theme.smallFont
+                Layout.alignment: Qt.AlignRight
+            }
+        }
+
+        ColumnLayout {
             id: col
+            visible: root.panneau === "temps"
             anchors.fill: parent
             anchors.margins: parent.m
             spacing: Kirigami.Units.largeSpacing
@@ -555,13 +841,13 @@ PlasmoidItem {
                     Layout.preferredWidth: Math.round(Kirigami.Units.gridUnit * 1.1)
                     Layout.preferredHeight: Kirigami.Units.gridUnit * 2
                     value: temps.cpu
-                    color: root.heat(temps.cpu, 70, 90)
+                    color: root.thermometre(temps.cpu)
                     trackColor: root.track
                 }
                 Num {
                     text: temps.fmt(temps.cpu)
                     font.pixelSize: Kirigami.Units.gridUnit * 2
-                    color: root.textHeat(temps.cpu, 70, 90)
+                    color: root.chaleur(temps.cpu)
                 }
                 ColumnLayout {
                     spacing: 0
@@ -651,6 +937,147 @@ PlasmoidItem {
                 Layout.alignment: Qt.AlignRight
             }
         }
+
+        ColumnLayout {
+            id: colC
+            visible: root.panneau === "claude"
+            anchors.fill: parent
+            anchors.margins: parent.m
+            spacing: Kirigami.Units.smallSpacing
+            readonly property var p: root.projets
+            readonly property var liste: p ? p.projets.filter(x => x.points > 0) : []
+            readonly property real total: liste.reduce((s, x) => s + x.points, 0)
+            readonly property real plus: liste.length ? liste[0].points : 1
+            readonly property var tete: liste.slice(0, 6)
+            readonly property real reste: liste.slice(6).reduce((s, x) => s + x.points, 0)
+            readonly property var jours: p ? Object.keys(p.jours).sort().slice(-7) : []
+            readonly property real jourMax: jours.reduce((m, j) => Math.max(m, p.jours[j]), 0.1)
+            function part(x) { return total > 0 ? Math.round(100 * x / total) + " %" : "" }
+            function pile(j) {
+                const t = p.projets.filter(x => x.jours[j] > 0).sort((a, b) => b.jours[j] - a.jours[j])
+                const r = t.slice(0, 4).map(x => ({ v: x.jours[j], rgb: x.rgb }))
+                const autres = t.slice(4).reduce((s, x) => s + x.jours[j], 0)
+                if (autres > 0) r.push({ v: autres, rgb: "58,58,68" })
+                return r.reverse()
+            }
+
+            Kirigami.Heading { level: 4; text: "Claude : où part ta semaine" }
+            RowLayout {
+                spacing: Kirigami.Units.gridUnit * 2
+                Repeater {
+                    model: [{ t: "Semaine", v: root.week }, { t: "5 h", v: root.session }]
+                    ColumnLayout {
+                        required property var modelData
+                        spacing: 0
+                        PlasmaComponents.Label { text: modelData.t; opacity: root.secondary }
+                        PlasmaComponents.Label {
+                            text: root.pct(modelData.v)
+                            font.pixelSize: Kirigami.Units.gridUnit * 2
+                            font.weight: Font.DemiBold
+                            font.features: ({ "tnum": 1 })
+                            color: modelData.v < 0 ? root.dim : root.violet
+                        }
+                    }
+                }
+            }
+            PlasmaComponents.Label {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                opacity: root.secondary
+                text: !colC.p ? "Calcul…" : Math.round(colC.p.semaine.u) + " % de la semaine utilisés depuis " + root.day(colC.p.semaine.debut) + " · 1 point = 1 % de ta semaine"
+            }
+            Kirigami.Heading { level: 5; text: "Par projet"; Layout.topMargin: Kirigami.Units.smallSpacing }
+            Repeater {
+                model: colC.tete
+                RowLayout {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    spacing: Kirigami.Units.smallSpacing
+                    Rectangle { Layout.preferredWidth: 9; Layout.preferredHeight: 9; radius: 4.5; color: root.teinte(modelData.rgb) }
+                    PlasmaComponents.Label { text: modelData.titre; elide: Text.ElideRight; Layout.fillWidth: true; Layout.preferredWidth: 1 }
+                    Rectangle {
+                        Layout.preferredWidth: Kirigami.Units.gridUnit * 5
+                        Layout.preferredHeight: 8
+                        radius: 4
+                        color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.1)
+                        Rectangle { width: parent.width * modelData.points / colC.plus; height: parent.height; radius: 4; color: root.teinte(modelData.rgb) }
+                    }
+                    Num { text: root.fr1(modelData.points) + " pt"; Layout.preferredWidth: Kirigami.Units.gridUnit * 2.6; horizontalAlignment: Text.AlignRight }
+                    PlasmaComponents.Label {
+                        text: colC.part(modelData.points)
+                        opacity: root.secondary
+                        font: Kirigami.Theme.smallFont
+                        Layout.preferredWidth: Kirigami.Units.gridUnit * 1.8
+                        horizontalAlignment: Text.AlignRight
+                    }
+                }
+            }
+            RowLayout {
+                visible: colC.reste > 0
+                Layout.fillWidth: true
+                PlasmaComponents.Label { text: (colC.liste.length - colC.tete.length) + " autres"; opacity: root.secondary; Layout.fillWidth: true }
+                Num { text: root.fr1(colC.reste) + " pt" }
+                PlasmaComponents.Label { text: colC.part(colC.reste); opacity: root.secondary; font: Kirigami.Theme.smallFont; Layout.preferredWidth: Kirigami.Units.gridUnit * 1.8; horizontalAlignment: Text.AlignRight }
+            }
+
+            Kirigami.Heading { level: 5; text: "Par jour"; Layout.topMargin: Kirigami.Units.smallSpacing; visible: colC.jours.length > 0 }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+                Repeater {
+                    model: colC.jours
+                    ColumnLayout {
+                        required property string modelData
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 1
+                        spacing: 2
+                        PlasmaComponents.Label { text: root.fr1(colC.p.jours[modelData]); font: Kirigami.Theme.smallFont; Layout.alignment: Qt.AlignHCenter }
+                        Item {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: Kirigami.Units.gridUnit * 4
+                            Column {
+                                anchors.bottom: parent.bottom
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                width: Math.min(parent.width, Kirigami.Units.gridUnit * 1.6)
+                                spacing: 2
+                                Repeater {
+                                    model: colC.pile(modelData)
+                                    Rectangle {
+                                        required property var modelData
+                                        width: parent.width
+                                        height: Math.max(2, Kirigami.Units.gridUnit * 4 * modelData.v / colC.jourMax - 2)
+                                        radius: 2
+                                        color: root.teinte(modelData.rgb)
+                                    }
+                                }
+                            }
+                        }
+                        PlasmaComponents.Label {
+                            text: new Date(modelData + "T12:00").toLocaleString(Qt.locale(), "ddd d")
+                            opacity: root.secondary
+                            font: Kirigami.Theme.smallFont
+                            Layout.alignment: Qt.AlignHCenter
+                        }
+                    }
+                }
+            }
+            PlasmaComponents.Label {
+                text: "Double-clic sur les anneaux : le détail complet (page Coordination)."
+                opacity: root.secondary
+                font: Kirigami.Theme.smallFont
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+            }
+        }
+    }
+
+    P5Support.DataSource {
+        id: projetsSrc
+        engine: "executable"
+        onNewData: (source, data) => {
+            disconnectSource(source)
+            try { root.projets = JSON.parse(data["stdout"]) } catch (e) {}
+        }
     }
 
     P5Support.DataSource {
@@ -659,7 +1086,7 @@ PlasmoidItem {
         connectedSources: []
         onNewData: (source, data) => {
             disconnectSource(source)
-            root.handle(data["stdout"])
+            root.handle(data["stdout"], source.endsWith("--cache"))
         }
     }
 
@@ -676,6 +1103,16 @@ PlasmoidItem {
         }
     }
 
+    // Détail des watts : un lancement de watts-detail toutes les 2 s, panneau watts ouvert seulement.
+    P5Support.DataSource {
+        engine: "executable"
+        interval: 2000
+        connectedSources: root.expanded && root.panneau === "watts" ? [root.detailCmd] : []
+        onNewData: (source, data) => {
+            try { root.detail = JSON.parse(data["stdout"]); root.detailAt = Date.now() } catch (e) {}
+        }
+    }
+
     // Après une mise en veille, le moteur « time » signale le saut d'horloge :
     // on actualise tout de suite. Fuseau que rien d'autre n'utilise + intervalle 0
     // = jamais de réveil périodique.
@@ -686,22 +1123,22 @@ PlasmoidItem {
         onNewData: if (Date.now() - root.lastRun > 120000) root.refresh()
     }
 
-    Timer { id: poll; interval: root.minPoll; repeat: true; running: true; onTriggered: root.refresh() }
-    Timer { id: resetTimer; repeat: false; onTriggered: root.refresh() }
-    // Nouvel essai après 150 s : le script refuse de rappeler l'API moins de 2 min après.
-    Timer { id: retry; interval: 150000; repeat: false; onTriggered: root.refresh() }
-    // Watts : 1 lecture toutes les 3 s en lecture directe, rien si replié ;
-    // sinon c'est le mode « cat » ci-dessus.
-    Timer { interval: 3000; repeat: true; running: root.xhrOk && !root.collapsed; triggeredOnStart: true; onTriggered: root.sample() }
-
-    // Fenêtres Claude : quelques petits fichiers lus toutes les 2 s (lecture directe, sans processus).
-    Timer { interval: 2000; repeat: true; running: true; triggeredOnStart: true; onTriggered: root.scanClaudes() }
     P5Support.DataSource {
-        id: claudeExec
+        id: capot
         engine: "executable"
-        connectedSources: []
-        onNewData: (source, data) => disconnectSource(source)
+        onNewData: (source, data) => {
+            disconnectSource(source)
+            root.capotEcran = (data["stdout"] || "").trim().endsWith("1")
+            root.capotOccupe = false
+        }
     }
 
-    Component.onCompleted: refresh()
+    Timer { id: poll; interval: root.pollMs; repeat: true; running: true; onTriggered: root.refresh() }
+    Timer { id: resetTimer; repeat: false; onTriggered: root.refresh() }
+    Timer { id: retry; repeat: false; onTriggered: root.refresh() }
+    // Watts : 1 lecture toutes les 3 s en lecture directe, rien si replié ;
+    // sinon c'est le mode « cat » ci-dessus.
+    Timer { interval: 3000; repeat: true; running: root.xhrOk && !root.collapsed; triggeredOnStart: true; onTriggered: { root.sample(); root.guetter() } }
+
+    Component.onCompleted: { exec.connectSource(cmd + " --cache"); refresh(); horlogeTimer.start(); capot.connectSource(capotCmd + " etat") }
 }

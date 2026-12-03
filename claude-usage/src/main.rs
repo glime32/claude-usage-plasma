@@ -1,11 +1,22 @@
 // claude-usage: Claude usage (5 h session + week) for the Plasma widget,
 // plus PC and phone notifications when a limit resets.
 //
-// No daemon: the widget runs this from time to time (every 10 to 30 min).
+// No daemon: the widget runs this from time to time (every 10 to 30 min), scripts too.
 // Rust port of the old Python script: same files, same JSON, a few ms of CPU.
 //
+// Whoever asks gets the last known numbers at once when they are under 5 min old. They
+// come from the API, or from the Claude Code windows themselves (see `absorb`). Only one
+// of us calls the API at a time, and after a failure the wait doubles each time.
+//
 //   claude-usage            -> one JSON line (read by the widget)
+//   claude-usage --cache    -> same line from the last known numbers, at once, no network
+//   claude-usage --frais    -> same line, asked by a click: a number over 1 min old is renewed
 //   claude-usage --status   -> human summary
+//   claude-usage --journal  -> who asked, how many API calls, how many failed
+//   claude-usage --projets [--jours N] [--json]
+//                           -> points of the week spent by each project (window title), by day
+//   claude-usage --tours TITRE [--jours N]
+//                           -> each message sent to the windows with that title and its cost
 //   claude-usage --test     -> test notification on the PC and the phone
 //   claude-usage --agenda [client_secret.json]
 //                           -> connect Google Calendar once (browser), then sync now
@@ -14,12 +25,15 @@
 // the 5 h reset only once the 5 h limit hit 100 %. Our events carry a private
 // "claude-usage" property; anything without it is never changed or deleted.
 
+mod projets;
+
 use serde_json::{json, Map, Value};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -29,8 +43,15 @@ const TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"; // Claude Code's
 const UA: &str = "claude-usage-widget/2.0";
 const NTFY_MAX_DELAY: f64 = (3 * 86400 - 900) as f64; // ntfy.sh schedules at most 3 days ahead
-const MIN_GAP: f64 = 120.0; // at most one API call every 2 min
-const RATE_GAP: f64 = 300.0; // after an HTTP 429, 5 min without calling the API
+// Seconds between two API calls while no Claude window gives the numbers. The API never
+// said how often it may be asked, and the limit is shared with every Claude Code window.
+const PACE: f64 = 300.0;
+const PACE_MAX: f64 = 1800.0;
+const FRESH_CLICK: f64 = 60.0;
+const NO_NET: &str = "pas de réseau";
+const FLOOR: f64 = 30.0; // never two API calls closer than this
+const LOCK_WAIT: f64 = 14.0; // someone else is calling the API: wait for its answer, not longer
+const JOURNAL_MAX: u64 = 200_000;
 
 const GOOGLE_AUTH: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN: &str = "https://oauth2.googleapis.com/token";
@@ -50,6 +71,8 @@ struct Paths {
     google: PathBuf,
     sdir: PathBuf,
     state: PathBuf,
+    feed: PathBuf,
+    journal: PathBuf,
 }
 
 fn paths() -> Paths {
@@ -65,6 +88,12 @@ fn paths() -> Paths {
         conf: cdir.join("config.json"),
         google: cdir.join("google.json"),
         state: sdir.join("state.json"),
+        // written by the status line of the Claude Code windows (claude-hook --ligne)
+        feed: match std::env::var("XDG_RUNTIME_DIR") {
+            Ok(v) if !v.is_empty() => PathBuf::from(v).join("claude-usage/fenetres.json"),
+            _ => sdir.join("fenetres.json"),
+        },
+        journal: sdir.join("journal.tsv"),
         sdir,
     }
 }
@@ -101,6 +130,26 @@ fn lock(path: &Path) -> std::io::Result<File> {
     Ok(f) // released when dropped
 }
 
+fn lock_within(path: &Path, secs: f64) -> Option<File> {
+    let f = OpenOptions::new().write(true).create(true).truncate(false).open(path).ok()?;
+    let end = now() + secs;
+    loop {
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Some(f);
+        }
+        if now() >= end {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+struct Resp {
+    code: u16,
+    body: Vec<u8>,
+    after: Option<f64>, // Retry-After, in seconds
+}
+
 // curl reads its whole request from stdin (-K -), so tokens never show up in `ps`.
 fn http(url: &str, data: Option<&Value>, headers: &[(&str, String)], timeout: u32) -> Result<(u16, Vec<u8>), String> {
     let method = if data.is_some() { "POST" } else { "GET" };
@@ -108,8 +157,15 @@ fn http(url: &str, data: Option<&Value>, headers: &[(&str, String)], timeout: u3
 }
 
 fn request(method: &str, url: &str, body: Option<(&str, String)>, headers: &[(&str, String)], timeout: u32) -> Result<(u16, Vec<u8>), String> {
+    call(method, url, body, headers, timeout).map(|r| (r.code, r.body))
+}
+
+fn call(method: &str, url: &str, body: Option<(&str, String)>, headers: &[(&str, String)], timeout: u32) -> Result<Resp, String> {
     let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
-    let mut cfg = format!("url = {}\nrequest = {method}\nsilent\nmax-time = {timeout}\nwrite-out = \"\\n%{{http_code}}\"\n", quote(url));
+    let mut cfg = format!(
+        "url = {}\nrequest = {method}\nsilent\nconnect-timeout = 6\nmax-time = {timeout}\nwrite-out = \"\\n%{{http_code}} %header{{retry-after}}\"\n",
+        quote(url)
+    );
     cfg += &format!("header = {}\n", quote(&format!("User-Agent: {UA}")));
     for (k, v) in headers {
         cfg += &format!("header = {}\n", quote(&format!("{k}: {v}")));
@@ -128,12 +184,14 @@ fn request(method: &str, url: &str, body: Option<(&str, String)>, headers: &[(&s
     child.stdin.take().unwrap().write_all(cfg.as_bytes()).map_err(|e| e.to_string())?;
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     let body = out.stdout;
-    let cut = body.iter().rposition(|&b| b == b'\n').ok_or("pas de réponse")?;
-    let code = std::str::from_utf8(&body[cut + 1..]).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    let tail = body.iter().rposition(|&b| b == b'\n').map(|cut| (cut, String::from_utf8_lossy(&body[cut + 1..]).into_owned()));
+    let mut words = tail.as_ref().map(|t| t.1.split_whitespace()).into_iter().flatten();
+    let code: u16 = words.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     if code == 0 {
-        return Err("pas de réseau".into());
+        return Err(if out.status.code() == Some(28) { "pas de réponse à temps" } else { NO_NET }.into());
     }
-    Ok((code, body[..cut].to_vec()))
+    let after = words.next().and_then(|s| s.parse::<f64>().ok()).filter(|a| *a > 0.0);
+    Ok(Resp { code, body: body[..tail.unwrap().0].to_vec(), after })
 }
 
 // ISO 8601 -> epoch rounded to the minute (the API returns varying microseconds)
@@ -181,26 +239,125 @@ fn hm(t: i64) -> String {
     format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
 }
 
+enum Fail {
+    Rate(Option<f64>),
+    Net(String),
+    Token(String),
+    Other(String),
+}
+
+impl Fail {
+    fn kind(&self) -> &'static str {
+        match self {
+            Fail::Rate(_) => "429",
+            Fail::Net(_) => "reseau",
+            Fail::Token(_) => "jeton",
+            Fail::Other(_) => "autre",
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Fail::Rate(_) => "trop de requêtes".into(),
+            Fail::Net(e) | Fail::Token(e) | Fail::Other(e) => e.chars().take(120).collect(),
+        }
+    }
+
+    // Seconds without calling the API after the n-th failure in a row: each one waits
+    // twice as long as the one before. The network one starts short: after a resume
+    // the Wi-Fi is back within seconds.
+    fn wait(&self, n: u32) -> f64 {
+        let grow = |first: f64, cap: f64| (first * 2f64.powi(n.clamp(1, 12) as i32 - 1)).min(cap);
+        match self {
+            Fail::Net(_) => grow(20.0, 600.0),
+            Fail::Rate(after) => grow(300.0, 3600.0).max(after.unwrap_or(0.0).min(6.0 * 3600.0)),
+            Fail::Token(_) => grow(600.0, 3600.0),
+            Fail::Other(_) => grow(120.0, 1800.0),
+        }
+    }
+}
+
+// Who launched us, for the journal: the widget, or the script a shell is running.
+fn who() -> String {
+    let mut pid = unsafe { libc::getppid() } as i64;
+    for _ in 0..4 {
+        let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default().trim().to_string();
+        let raw = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let args: Vec<String> = raw.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+        let shell = matches!(comm.as_str(), "bash" | "sh" | "zsh" | "dash");
+        let inline = shell && args.iter().skip(1).take_while(|a| a.starts_with('-')).any(|a| a.contains('c'));
+        if inline || matches!(comm.as_str(), "timeout" | "nice" | "env") {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            match stat.rsplit(") ").next().and_then(|s| s.split(' ').nth(1)).and_then(|s| s.parse().ok()) {
+                Some(up) if up > 1 => pid = up,
+                _ => return comm,
+            }
+            continue;
+        }
+        if shell {
+            if let Some(script) = args.iter().skip(1).find(|a| !a.starts_with('-') && !a.is_empty()) {
+                return script.rsplit('/').next().unwrap_or(script).chars().take(40).collect();
+            }
+        }
+        return if comm == "plasmashell" { "widget".into() } else { comm };
+    }
+    "?".into()
+}
+
+// One line per launch and per API call, so the failures can be counted afterwards.
+fn note(p: &Paths, what: &str, result: &str, ms: f64) {
+    static WHO: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if fs::metadata(&p.journal).is_ok_and(|m| m.len() > JOURNAL_MAX) {
+        let _ = fs::rename(&p.journal, p.journal.with_extension("1.tsv"));
+    }
+    if let Ok(mut f) = OpenOptions::new().append(true).create(true).mode(0o600).open(&p.journal) {
+        let _ = writeln!(f, "{}\t{}\t{what}\t{result}\t{}", now() as i64, WHO.get_or_init(who), ms as i64);
+    }
+}
+
+fn cred_stamp(p: &Paths) -> i64 {
+    fs::metadata(&p.cred)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 // Token: we read Claude Code's; if it expired (overnight), refresh it exactly
 // like a second Claude Code window would, then write it back.
-fn token(p: &Paths) -> Result<String, String> {
-    let fresh = |o: &Value| o["expiresAt"].as_f64().unwrap_or(0.0) > now() * 1000.0 + 60_000.0;
-    let cred = Value::Object(load(&p.cred));
-    let o = &cred["claudeAiOauth"];
-    let Some(access) = o["accessToken"].as_str().filter(|s| !s.is_empty()) else {
-        return Err("pas connecté : lance `claude` une fois".into());
+// `refused`: a token the API just answered 401 to; only another one will do.
+fn token(p: &Paths, refused: Option<&str>) -> Result<String, Fail> {
+    let good = |o: &Value| {
+        let a = o["accessToken"].as_str().unwrap_or("");
+        !a.is_empty() && Some(a) != refused && o["expiresAt"].as_f64().unwrap_or(0.0) > now() * 1000.0 + 60_000.0
     };
-    if fresh(o) {
-        return Ok(access.to_string());
-    }
-    fs::create_dir_all(&p.sdir).map_err(|e| e.to_string())?;
-    let _lk = lock(&p.sdir.join("refresh.lock")).map_err(|e| e.to_string())?;
-    let cred: Value = serde_json::from_str(&fs::read_to_string(&p.cred).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let access = |o: &Value| o["accessToken"].as_str().unwrap_or_default().to_string();
+    let read = || -> Result<Value, Fail> {
+        let text = fs::read_to_string(&p.cred).map_err(|_| Fail::Token("pas connecté : lance `claude` une fois".into()))?;
+        serde_json::from_str(&text).map_err(|_| Fail::Other("identifiants illisibles".into()))
+    };
+    let cred = read()?;
     let o = &cred["claudeAiOauth"];
-    if fresh(o) {
-        return Ok(o["accessToken"].as_str().unwrap_or_default().to_string()); // refreshed meanwhile by Claude Code
+    if access(o).is_empty() {
+        return Err(Fail::Token("pas connecté : lance `claude` une fois".into()));
+    }
+    if good(o) {
+        return Ok(access(o));
+    }
+    if refused.is_some() {
+        return Err(Fail::Token("jeton refusé par l'API (401) : lance `claude` une fois".into()));
+    }
+    let _lk = lock(&p.sdir.join("refresh.lock")).map_err(|e| Fail::Other(e.to_string()))?;
+    let cred = read()?;
+    let o = &cred["claudeAiOauth"];
+    if good(o) {
+        return Ok(access(o)); // refreshed meanwhile by Claude Code
     }
     let used = o["refreshToken"].as_str().unwrap_or_default().to_string();
+    if used.is_empty() {
+        return Err(Fail::Token("jeton expiré : lance `claude` une fois".into()));
+    }
     let scopes: Vec<&str> = o["scopes"].as_array().map(|a| a.iter().filter_map(|s| s.as_str()).collect()).unwrap_or_default();
     let body = json!({
         "grant_type": "refresh_token",
@@ -208,15 +365,34 @@ fn token(p: &Paths) -> Result<String, String> {
         "client_id": CLIENT_ID,
         "scope": scopes.join(" "),
     });
-    let (st, resp) = http(TOKEN_URL, Some(&body), &[], 30)?;
-    if st != 200 {
-        return Err(format!("jeton refusé ({st}) : lance `claude` une fois"));
+    let t0 = now();
+    let r = call("POST", TOKEN_URL, Some(("application/json", body.to_string())), &[], 15);
+    let ms = (now() - t0) * 1000.0;
+    let r = match r {
+        Ok(r) => r,
+        Err(e) => {
+            note(p, "jeton", if e.contains("temps") { "delai" } else { "reseau" }, ms);
+            return Err(Fail::Net(e));
+        }
+    };
+    note(p, "jeton", &r.code.to_string(), ms);
+    if r.code != 200 {
+        // a Claude Code window may have renewed it at the same moment: then its token is in the file
+        let cred = read()?;
+        if good(&cred["claudeAiOauth"]) {
+            return Ok(access(&cred["claudeAiOauth"]));
+        }
+        return Err(match r.code {
+            429 => Fail::Rate(r.after),
+            500.. => Fail::Other(format!("serveur du jeton : HTTP {}", r.code)),
+            st => Fail::Token(format!("jeton refusé ({st}) : lance `claude` une fois")),
+        });
     }
-    let d: Value = serde_json::from_slice(&resp).map_err(|e| e.to_string())?;
-    let new_access = d["access_token"].as_str().ok_or("réponse du jeton illisible")?.to_string();
+    let d: Value = serde_json::from_slice(&r.body).map_err(|e| Fail::Other(e.to_string()))?;
+    let new_access = d["access_token"].as_str().ok_or_else(|| Fail::Other("réponse du jeton illisible".into()))?.to_string();
     let t = now() * 1000.0;
-    let mut cred: Value = serde_json::from_str(&fs::read_to_string(&p.cred).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let o = cred["claudeAiOauth"].as_object_mut().ok_or("identifiants illisibles")?;
+    let mut cred = read()?;
+    let o = cred["claudeAiOauth"].as_object_mut().ok_or_else(|| Fail::Other("identifiants illisibles".into()))?;
     if o.get("refreshToken").and_then(|v| v.as_str()) != Some(used.as_str()) {
         return Ok(new_access); // Claude Code wrote a newer token: leave it alone
     }
@@ -229,28 +405,39 @@ fn token(p: &Paths) -> Result<String, String> {
     if let Some(sc) = d["scope"].as_str().filter(|s| !s.is_empty()) {
         o.insert("scopes".into(), json!(sc.split_whitespace().collect::<Vec<_>>()));
     }
-    save(&p.cred, &cred).map_err(|e| e.to_string())?;
+    save(&p.cred, &cred).map_err(|e| Fail::Other(e.to_string()))?;
     Ok(new_access)
 }
 
-enum Fail {
-    RateLimited,
-    Other(String),
-}
-
 fn fetch(p: &Paths) -> Result<Value, Fail> {
-    let tok = token(p).map_err(Fail::Other)?;
-    let headers = [
-        ("Authorization", format!("Bearer {tok}")),
-        ("anthropic-beta", "oauth-2025-04-20".to_string()),
-        ("Accept", "application/json".to_string()),
-    ];
-    let (st, body) = http(USAGE_URL, None, &headers, 15).map_err(Fail::Other)?;
-    match st {
-        429 => Err(Fail::RateLimited),
-        200 => serde_json::from_slice(&body).map_err(|e| Fail::Other(e.to_string())),
-        _ => Err(Fail::Other(format!("API usage : HTTP {st}"))),
+    let mut tok = token(p, None)?;
+    for first in [true, false] {
+        let headers = [
+            ("Authorization", format!("Bearer {tok}")),
+            ("anthropic-beta", "oauth-2025-04-20".to_string()),
+            ("Accept", "application/json".to_string()),
+        ];
+        let t0 = now();
+        let r = call("GET", USAGE_URL, None, &headers, 10);
+        let ms = (now() - t0) * 1000.0;
+        let r = match r {
+            Ok(r) => r,
+            Err(e) => {
+                note(p, "usage", if e.contains("temps") { "delai" } else { "reseau" }, ms);
+                return Err(Fail::Net(e));
+            }
+        };
+        note(p, "usage", &r.code.to_string(), ms);
+        match r.code {
+            200 => return serde_json::from_slice(&r.body).map_err(|e| Fail::Other(format!("réponse illisible : {e}"))),
+            429 => return Err(Fail::Rate(r.after)),
+            // a window renewed the token between our read and our call: take the one in the file, once
+            401 if first => tok = token(p, Some(&tok))?,
+            401 => return Err(Fail::Token("jeton refusé par l'API (401) : lance `claude` une fois".into())),
+            st => return Err(Fail::Other(format!("API usage : HTTP {st}"))),
+        }
     }
+    unreachable!()
 }
 
 fn desktop(title: &str, body: &str) {
@@ -550,12 +737,10 @@ fn remove(tok: &str, id: &str, k: &str) -> Result<&'static str, String> {
     if st == 204 || st == 410 { Ok("retiré de l'agenda") } else { Err(cal_err("suppression", st, &d)) }
 }
 
-// Called only after a successful usage fetch (so never offline); a failure is retried next time.
-fn agenda(p: &Paths, st: &mut Map<String, Value>, t: f64) -> Vec<String> {
-    let mut log = Vec::new();
-    if !p.google.exists() || obj(st, "agenda").get("off").and_then(|v| v.as_bool()) == Some(true) {
-        return log;
-    }
+type Todo = (&'static str, &'static str, Option<i64>, Option<String>);
+
+// What the calendar should change: window, title, wanted reset time, event we already have.
+fn agenda_plan(st: &mut Map<String, Value>, t: f64) -> Vec<Todo> {
     let mut todo = Vec::new();
     for (k, title, _) in WINDOWS {
         let last = st.get("last").and_then(|l| l.get(k)).cloned().unwrap_or(json!({}));
@@ -571,6 +756,16 @@ fn agenda(p: &Paths, st: &mut Map<String, Value>, t: f64) -> Vec<String> {
             todo.push((k, title, want, had_id));
         }
     }
+    todo
+}
+
+// A failure is retried later, never sooner than 10 min after it.
+fn agenda(p: &Paths, st: &mut Map<String, Value>, t: f64) -> Vec<String> {
+    let mut log = Vec::new();
+    if !p.google.exists() || obj(st, "agenda").get("off").and_then(|v| v.as_bool()) == Some(true) {
+        return log;
+    }
+    let todo = agenda_plan(st, t);
     if todo.is_empty() {
         obj(st, "agenda").remove("err");
         return log;
@@ -627,95 +822,453 @@ fn quand(r: i64) -> String {
     format!("{} {:02}/{:02} {:02}:{:02}", DAYS[tm.tm_wday as usize], tm.tm_mday, tm.tm_mon + 1, tm.tm_hour, tm.tm_min)
 }
 
-fn run(p: &Paths, cfg: &Map<String, Value>) -> Value {
-    let t = now();
-    let mut st = load(&p.state);
+fn num(st: &Map<String, Value>, k: &str) -> f64 {
+    st.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0)
+}
 
-    // 1) Windows that reached their reset time -> PC notification (works offline).
-    for (k, title, body) in WINDOWS {
-        let prev = st.get("last").and_then(|l| l.get(k)).cloned().unwrap_or(json!({}));
-        let Some(r) = prev["r"].as_i64() else { continue };
-        if t < r as f64 {
+fn window(st: &Map<String, Value>, k: &str) -> (f64, Option<i64>) {
+    let w = st.get("last").and_then(|l| l.get(k)).cloned().unwrap_or(Value::Null);
+    (w["u"].as_f64().unwrap_or(0.0), w["r"].as_i64())
+}
+
+// The Claude Code windows get the same two numbers with each of their answers, and their
+// status line drops them in a file: no API call needed while one of them works.
+// Inside one period usage only grows, so a lower number from an idle window is ignored.
+fn absorb(st: &mut Map<String, Value>, feed: &Map<String, Value>, t: f64) -> bool {
+    let ft = num(feed, "t");
+    let newer = ft > num(st, "t");
+    if ft < num(st, "t") || ft > t + 60.0 {
+        return false;
+    }
+    let mut changed = false;
+    for (k, _, _) in WINDOWS {
+        let Some(f) = feed.get(k) else { continue };
+        let (Some(fu), Some(fr)) = (f["u"].as_f64(), f["r"].as_i64()) else { continue };
+        if fr as f64 <= t {
             continue;
         }
-        if obj(&mut st, "notified").get(k).and_then(|v| v.as_i64()) != Some(r) {
-            obj(&mut st, "notified").insert(k.into(), json!(r));
-            if prev["u"].as_f64().unwrap_or(0.0) > 0.0 {
+        let (su, sr) = window(st, k);
+        let new = match sr {
+            Some(sr) if (fr - sr).abs() <= 120 => (fu > su).then_some((fu, sr)),
+            Some(sr) if fr < sr => None,
+            _ => Some((fu, fr)),
+        };
+        if let Some((u, r)) = new {
+            obj(st, "last").insert(k.into(), json!({"u": u, "r": r}));
+            changed = true;
+        }
+    }
+    if changed {
+        st.remove("calm");
+    }
+    if changed || newer {
+        st.insert("t".into(), json!(ft as i64));
+        st.insert("src".into(), json!("fenetres"));
+    }
+    changed
+}
+
+fn snapshot(p: &Paths, t: f64) -> (Map<String, Value>, bool) {
+    let mut st = load(&p.state);
+    let changed = absorb(&mut st, &load(&p.feed), t);
+    (st, changed)
+}
+
+fn reset_due(st: &Map<String, Value>, t: f64) -> bool {
+    WINDOWS.iter().any(|(k, _, _)| window(st, k).1.is_some_and(|r| r as f64 <= t))
+}
+
+// How old the number may get before the API is asked again. Usage that did not move at the
+// last calls is asked less often (5, 10, then 15 min); a click asks after a minute.
+fn fresh(st: &Map<String, Value>, click: bool) -> f64 {
+    if click {
+        return FRESH_CLICK;
+    }
+    num(st, "pace").max(PACE) * (1.0 + num(st, "calm").min(2.0))
+}
+
+fn api_due(p: &Paths, st: &Map<String, Value>, t: f64, click: bool) -> bool {
+    if t - num(st, "t") < fresh(st, click) || t - num(st, "tried") < FLOOR {
+        return false;
+    }
+    if t >= num(st, "next") {
+        return true;
+    }
+    match st.get("why").and_then(|v| v.as_str()) {
+        Some("jeton") => cred_stamp(p) != num(st, "cred") as i64, // Claude Code wrote a new token
+        Some("reseau") => click,
+        _ => false,
+    }
+}
+
+// "Too many requests" doubles the pace; 24 good answers in a row bring it back a minute.
+fn learn(st: &mut Map<String, Value>, refused: bool) {
+    let mut pace = num(st, "pace").max(PACE);
+    let mut good = num(st, "good") + 1.0;
+    if refused {
+        (pace, good) = ((pace * 2.0).min(PACE_MAX), 0.0);
+    } else if good >= 24.0 && pace > PACE {
+        (pace, good) = (pace - 60.0, 0.0);
+    }
+    if pace > PACE {
+        st.insert("pace".into(), json!(pace as i64));
+        st.insert("good".into(), json!(good as i64));
+    } else {
+        st.remove("pace");
+        st.remove("good");
+    }
+}
+
+fn rounded(st: &Map<String, Value>) -> Vec<(i64, Option<i64>)> {
+    WINDOWS.iter().map(|(k, _, _)| window(st, k)).map(|(u, r)| (u.round_ties_even() as i64, r)).collect()
+}
+
+// Windows that reached their reset time -> PC notification (works offline).
+fn resets(st: &mut Map<String, Value>, cfg: &Map<String, Value>, t: f64) {
+    for (k, title, body) in WINDOWS {
+        let (u, r) = window(st, k);
+        let Some(r) = r.filter(|&r| r as f64 <= t) else { continue };
+        if obj(st, "notified").get(k).and_then(|v| v.as_i64()) != Some(r) {
+            obj(st, "notified").insert(k.into(), json!(r));
+            if u > 0.0 {
                 let msg = format!("{body} à {}.", hm(r));
                 if cfg.get("desktop").and_then(|v| v.as_bool()).unwrap_or(true) {
                     desktop(title, &msg);
                 }
                 // could not be scheduled earlier: sent now
-                if obj(&mut st, "pushed").get(k).and_then(|v| v.as_i64()) != Some(r) && phone(cfg, title, &msg, None) {
-                    obj(&mut st, "pushed").insert(k.into(), json!(r));
+                if obj(st, "pushed").get(k).and_then(|v| v.as_i64()) != Some(r) && phone(cfg, title, &msg, None) {
+                    obj(st, "pushed").insert(k.into(), json!(r));
                 }
             }
         }
-        obj(&mut st, "last").insert(k.into(), json!({"u": 0, "r": null}));
+        obj(st, "last").insert(k.into(), json!({"u": 0, "r": null}));
     }
+}
 
-    // 2) Current usage + 3) phone notification scheduled at the reset time.
-    let rate_limited = st.get("rl").and_then(|v| v.as_bool()).unwrap_or(false);
-    let tried = st.get("tried").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let err: String;
-    if t - tried < if rate_limited { RATE_GAP } else { MIN_GAP } {
-        err = st.get("err").and_then(|v| v.as_str()).unwrap_or("").to_string(); // too soon: last result
-    } else {
-        st.insert("tried".into(), json!(t as i64));
-        st.insert("rl".into(), json!(false));
-        err = match fetch(p) {
-            Ok(data) => {
-                for (k, title, body) in WINDOWS {
-                    let w = &data[k];
-                    let mut u = w["utilization"].as_f64().unwrap_or(0.0);
-                    let mut r = w["resets_at"].as_str().and_then(ts);
-                    if r.is_some_and(|r| r as f64 <= t) {
-                        (u, r) = (0.0, None);
-                    }
-                    obj(&mut st, "last").insert(k.into(), json!({"u": u, "r": r}));
-                    if let Some(r) = r {
-                        let pushed = obj(&mut st, "pushed").get(k).and_then(|v| v.as_i64());
-                        if u > 0.0 && pushed != Some(r) && r as f64 - t <= NTFY_MAX_DELAY && phone(cfg, title, &format!("{body} à {}.", hm(r)), Some(r)) {
-                            obj(&mut st, "pushed").insert(k.into(), json!(r));
-                        }
-                    }
+fn poll(p: &Paths, st: &mut Map<String, Value>) {
+    let mut got = fetch(p);
+    // right after a resume the Wi-Fi needs a few seconds: not a failure yet
+    if num(st, "fails") == 0.0 {
+        for pause in [3, 4] {
+            if !matches!(&got, Err(Fail::Net(e)) if e == NO_NET) {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(pause));
+            got = fetch(p);
+        }
+    }
+    let t = now();
+    st.insert("tried".into(), json!(t as i64));
+    match got {
+        Ok(data) => {
+            let before = rounded(st);
+            for (k, _, _) in WINDOWS {
+                let w = &data[k];
+                let mut u = w["utilization"].as_f64().unwrap_or(0.0);
+                let mut r = w["resets_at"].as_str().and_then(ts);
+                if r.is_some_and(|r| r as f64 <= t) {
+                    (u, r) = (0.0, None);
                 }
-                st.insert("t".into(), json!(t as i64));
-                agenda(p, &mut st, t);
-                String::new()
+                obj(st, "last").insert(k.into(), json!({"u": u, "r": r}));
             }
-            Err(Fail::RateLimited) => {
-                st.insert("rl".into(), json!(true));
-                "trop de requêtes, nouvel essai plus tard".into()
+            st.insert("t".into(), json!(t as i64));
+            st.insert("src".into(), json!("api"));
+            st.insert("err".into(), json!(""));
+            st.insert("rl".into(), json!(false));
+            for k in ["why", "next", "fails", "cred"] {
+                st.remove(k);
             }
-            Err(Fail::Other(e)) => e.chars().take(120).collect(),
-        };
-        st.insert("err".into(), json!(err));
+            let calm = if rounded(st) == before { num(st, "calm") as i64 + 1 } else { 0 };
+            st.insert("calm".into(), json!(calm));
+            learn(st, false);
+        }
+        Err(f) => {
+            if matches!(f, Fail::Rate(_)) {
+                learn(st, true);
+            }
+            let n = num(st, "fails") as u32 + 1;
+            st.insert("fails".into(), json!(n));
+            st.insert("why".into(), json!(f.kind()));
+            st.insert("next".into(), json!((t + f.wait(n)) as i64));
+            st.insert("err".into(), json!(f.text()));
+            st.insert("rl".into(), json!(matches!(f, Fail::Rate(_))));
+            if matches!(f, Fail::Token(_)) {
+                st.insert("cred".into(), json!(cred_stamp(p)));
+            }
+        }
+    }
+}
+
+// Phone notifications still to schedule at a reset time (the ntfy server keeps them).
+fn to_push(cfg: &Map<String, Value>, st: &Map<String, Value>, t: f64) -> Vec<(&'static str, &'static str, String, i64)> {
+    if cfg.get("ntfy_topic").and_then(|v| v.as_str()).is_none_or(str::is_empty) {
+        return Vec::new();
+    }
+    WINDOWS
+        .iter()
+        .filter_map(|(k, title, body)| {
+            let (u, r) = window(st, k);
+            let r = r.filter(|&r| r as f64 > t && r as f64 - t <= NTFY_MAX_DELAY)?;
+            let pushed = st.get("pushed").and_then(|m| m.get(*k)).and_then(|v| v.as_i64());
+            (u > 0.0 && pushed != Some(r)).then(|| (*k, *title, format!("{body} à {}.", hm(r)), r))
+        })
+        .collect()
+}
+
+fn extras_due(p: &Paths, cfg: &Map<String, Value>, st: &mut Map<String, Value>, t: f64) -> bool {
+    let mut due = !to_push(cfg, st, t).is_empty();
+    if p.google.exists() {
+        let a = st.get("agenda").cloned().unwrap_or(Value::Null);
+        let plan = agenda_plan(st, t);
+        due |= !plan.is_empty() && a["off"] != true && a["retry"].as_f64().unwrap_or(0.0) <= t;
+    }
+    due
+}
+
+// Phone and calendar, in a process of its own: whoever asked for the numbers has them already,
+// and the lock is not held while ntfy or Google answer.
+fn suite(p: &Paths, cfg: &Map<String, Value>) {
+    let Some(_one) = lock_within(&p.sdir.join("suite.lock"), 0.0) else { return };
+    let t = now();
+    let st = load(&p.state);
+    let mut pushed = Vec::new();
+    for (k, title, msg, r) in to_push(cfg, &st, t) {
+        if phone(cfg, title, &msg, Some(r)) {
+            pushed.push((k, r));
+        }
+    }
+    let mut ag = st.clone();
+    agenda(p, &mut ag, t);
+    if ag.get("agenda").is_some_and(|a| a.get("err").is_some()) {
+        obj(&mut ag, "agenda").insert("retry".into(), json!(t as i64 + 600));
+    } else if let Some(a) = ag.get_mut("agenda").and_then(|a| a.as_object_mut()) {
+        a.remove("retry");
+    }
+    let _lk = lock(&p.sdir.join("run.lock"));
+    let mut cur = load(&p.state);
+    for (k, r) in pushed {
+        obj(&mut cur, "pushed").insert(k.into(), json!(r));
+    }
+    if let Some(a) = ag.remove("agenda") {
+        cur.insert("agenda".into(), a);
+    }
+    let _ = save(&p.state, &Value::Object(cur));
+}
+
+// Under the lock: only one of us calls the API, the others take its answer.
+fn work(p: &Paths, cfg: &Map<String, Value>, click: bool) -> (Map<String, Value>, bool) {
+    let t = now();
+    let (mut st, _) = snapshot(p, t);
+    resets(&mut st, cfg, t);
+    let called = api_due(p, &st, t, click);
+    if called {
+        poll(p, &mut st);
+    }
+    let t = now();
+    let more = t - num(&st, "suite") >= 120.0 && extras_due(p, cfg, &mut st, t);
+    if more {
+        st.insert("suite".into(), json!(t as i64));
     }
     let _ = save(&p.state, &Value::Object(st.clone()));
+    if more {
+        if let Ok(me) = std::env::current_exe() {
+            let _ = Command::new(me)
+                .arg("--suite")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn();
+        }
+    }
+    (st, called)
+}
 
-    let last = st.get("last").cloned().unwrap_or(json!({}));
-    let (f, s) = (&last["five_hour"], &last["seven_day"]);
-    let pct = |w: &Value| w["u"].as_f64().map(|u| u.round_ties_even() as i64).unwrap_or(-1);
-    let reset = |w: &Value| w["r"].as_i64().unwrap_or(0);
+// The line the widget reads. An API failure only counts while no newer number came in.
+// One line each time a number moves (t, 5 h %, its reset, week %, its reset): what
+// --projets needs to know what a point of the week is worth. Only the end of the file is read.
+fn historique(p: &Paths, st: &Map<String, Value>) {
+    let (u5, r5) = window(st, "five_hour");
+    let (u7, r7) = window(st, "seven_day");
+    if r7.is_none() && r5.is_none() {
+        return;
+    }
+    let ligne = format!("{}\t{}\t{}\t{}", u5, r5.unwrap_or(0), u7, r7.unwrap_or(0));
+    let f = p.sdir.join("historique.tsv");
+    let mut fin = String::new();
+    if let Ok(mut h) = File::open(&f) {
+        use std::io::{Seek, SeekFrom};
+        let n = h.metadata().map(|m| m.len()).unwrap_or(0);
+        let _ = h.seek(SeekFrom::Start(n.saturating_sub(200)));
+        let _ = h.read_to_string(&mut fin);
+    }
+    let dernier = fin.lines().last().and_then(|l| l.split_once('\t')).map(|x| x.1).unwrap_or("");
+    if dernier == ligne {
+        return;
+    }
+    if let Ok(mut h) = OpenOptions::new().append(true).create(true).mode(0o600).open(&f) {
+        let _ = writeln!(h, "{}\t{ligne}", num(st, "t") as i64);
+    }
+}
+
+fn line(st: &Map<String, Value>, t: f64) -> Value {
+    let shown = |k: &str| match window(st, k) {
+        (_, Some(r)) if r as f64 <= t => (0, 0),
+        (u, r) if st.get("last").and_then(|l| l.get(k)).is_some_and(|w| w["u"].is_number()) => (u.round_ties_even() as i64, r.unwrap_or(0)),
+        _ => (-1, 0),
+    };
+    let ((s, sr), (w, wr)) = (shown("five_hour"), shown("seven_day"));
+    let failed = num(st, "tried") > num(st, "t");
+    let mut err = st.get("err").and_then(|v| v.as_str()).filter(|_| failed).unwrap_or("").to_string();
+    let wait = if failed { (num(st, "next") - t).max(0.0).ceil() as i64 } else { 0 };
+    if wait > 60 {
+        err += &format!(", nouvel essai à {}", hm(num(st, "next") as i64));
+    }
     json!({
-        "ok": err.is_empty(), "e": err, "rl": st.get("rl").and_then(|v| v.as_bool()).unwrap_or(false),
-        "t": st.get("t").and_then(|v| v.as_i64()).unwrap_or(0),
-        "s": pct(f), "sr": reset(f), "w": pct(s), "wr": reset(s),
+        "ok": err.is_empty(), "e": err, "rl": failed && st.get("rl").and_then(|v| v.as_bool()).unwrap_or(false),
+        "t": num(st, "t") as i64, "s": s, "sr": sr, "w": w, "wr": wr, "n": wait,
     })
+}
+
+fn ago(secs: f64) -> String {
+    match secs as i64 {
+        s if s < 90 => "à l'instant".into(),
+        s if s < 5400 => format!("il y a {} min", (s + 30) / 60),
+        s if s < 2 * 86400 => format!("il y a {} h", (s + 1800) / 3600),
+        s => format!("il y a {} j", s / 86400),
+    }
+}
+
+fn status(p: &Paths, st: &Map<String, Value>, out: &Value) {
+    let row = |name: &str, u: &Value, r: i64, day: bool| {
+        let mut l = format!("{name} : {u} %");
+        if r != 0 {
+            l += &format!("  (réinit. {})", if day { quand(r) } else { hm(r) });
+        }
+        l
+    };
+    println!("{}", row("Session ", &out["s"], out["sr"].as_i64().unwrap_or(0), false));
+    println!("{}", row("Semaine ", &out["w"], out["wr"].as_i64().unwrap_or(0), true));
+    if let Some(e) = out["e"].as_str().filter(|e| !e.is_empty()) {
+        println!("Erreur  : {e}");
+    }
+    if num(st, "t") > 0.0 {
+        let by = if st.get("src").and_then(|v| v.as_str()) == Some("fenetres") { "une fenêtre Claude" } else { "l'API" };
+        println!("Relevé   : {}, par {by}", ago(now() - num(st, "t")));
+    }
+    if p.google.exists() {
+        let a = st.get("agenda").cloned().unwrap_or(Value::Null);
+        let mut l: Vec<String> = WINDOWS
+            .iter()
+            .filter_map(|(k, _, _)| a[k]["r"].as_i64().map(|r| format!("{} {}", if *k == "five_hour" { "5 h" } else { "semaine" }, quand(r))))
+            .collect();
+        if a["off"] == true {
+            l = vec!["débranché, relance claude-usage --agenda".into()];
+        } else if l.is_empty() {
+            l.push("branché, aucun événement à venir".into());
+        }
+        if let Some(e) = a["err"].as_str() {
+            l.push(format!("erreur : {e}"));
+        }
+        println!("Agenda   : {}", l.join(" | "));
+    }
+}
+
+fn journal(p: &Paths) {
+    let mut text = fs::read_to_string(p.journal.with_extension("1.tsv")).unwrap_or_default();
+    text += &fs::read_to_string(&p.journal).unwrap_or_default();
+    let rows: Vec<Vec<&str>> = text.lines().map(|l| l.split('\t').collect::<Vec<_>>()).filter(|r| r.len() == 5).collect();
+    let Some(first) = rows.first().and_then(|r| r[0].parse::<i64>().ok()) else {
+        println!("Journal vide : il se remplit à chaque lancement de claude-usage.");
+        return;
+    };
+    let label = |code: &str, n: usize| match code {
+        "200" => if n > 1 { "réussis" } else { "réussi" }.to_string(),
+        "429" => "« trop de requêtes »".to_string(),
+        "400" | "401" => format!("jeton refusé ({code})"),
+        "reseau" => "sans réseau".to_string(),
+        "delai" => "sans réponse à temps".to_string(),
+        c => format!("HTTP {c}"),
+    };
+    let count = |rows: &[&Vec<&str>], col: usize| {
+        let mut c: Vec<(String, usize)> = Vec::new();
+        for r in rows {
+            match c.iter_mut().find(|(k, _)| k == r[col]) {
+                Some(e) => e.1 += 1,
+                None => c.push((r[col].to_string(), 1)),
+            }
+        }
+        c.sort_by(|a, b| b.1.cmp(&a.1));
+        c
+    };
+    let asked: Vec<&Vec<&str>> = rows.iter().filter(|r| r[2] != "jeton").collect();
+    let calls: Vec<&Vec<&str>> = rows.iter().filter(|r| r[2] == "usage").collect();
+    let tokens: Vec<&Vec<&str>> = rows.iter().filter(|r| r[2] == "jeton").collect();
+    let s = |n: usize| if n > 1 { "s" } else { "" };
+    println!("Depuis le {} : {} demande{}, {} appel{} à l'API", quand(first), asked.len(), s(asked.len()), calls.len(), s(calls.len()));
+    if !calls.is_empty() {
+        let mut ok: Vec<i64> = calls.iter().filter(|r| r[3] == "200").filter_map(|r| r[4].parse().ok()).collect();
+        ok.sort();
+        let parts: Vec<String> = count(&calls, 3).iter().map(|(k, n)| format!("{n} {}", label(k, *n))).collect();
+        let med = ok.get(ok.len() / 2).map(|ms| format!(" ; réponse en {} ms (médiane)", ms)).unwrap_or_default();
+        println!("Appels à l'API : {}{med}", parts.join(", "));
+    }
+    if !tokens.is_empty() {
+        let parts: Vec<String> = count(&tokens, 3).iter().map(|(k, n)| format!("{n} {}", label(k, *n))).collect();
+        println!("Renouvellements du jeton : {}", parts.join(", "));
+    }
+    let waited = asked.iter().filter(|r| r[2] == "attente").count();
+    if waited > 0 {
+        println!("Réponses données sans attendre un appel en cours : {waited}");
+    }
+    let parts: Vec<String> = count(&asked, 1).iter().take(8).map(|(k, n)| format!("{k} {n}")).collect();
+    println!("Qui demande : {}", parts.join(", "));
+    let pace = num(&load(&p.state), "pace").max(PACE) / 60.0;
+    let slowed = if pace > PACE / 60.0 { " (ralenti après un « trop de requêtes »)" } else { "" };
+    println!(
+        "Rythme : sans chiffre des fenêtres Claude, un appel toutes les {pace:.0} min{slowed}, {:.0} min quand l'usage ne bouge pas",
+        pace * 3.0
+    );
+    let bad: Vec<&Vec<&str>> = rows.iter().filter(|r| r[2] != "cache" && r[2] != "attente" && r[3] != "200").collect();
+    if !bad.is_empty() {
+        println!("Derniers échecs :");
+        for r in bad.iter().rev().take(10).rev() {
+            let when = r[0].parse::<i64>().map(quand).unwrap_or_default();
+            println!("  {when}  {} ({})  {}", label(r[3], 1), r[2], r[1]);
+        }
+    }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |a: &str| args.iter().any(|x| x == a);
     let p = paths();
     let cfg = load(&p.conf);
-    if args.iter().any(|a| a == "--test") {
+    if has("--test") {
         desktop("Claude : test", "Les notifications PC marchent.");
         let ok = phone(&cfg, "Claude : test", "Les notifications téléphone marchent.", None);
         println!("PC : envoyé | téléphone : {}", if ok { "envoyé" } else { "échec (topic ntfy manquant ou pas de réseau)" });
         return;
     }
     let _ = fs::create_dir_all(&p.sdir);
+    if has("--journal") {
+        return journal(&p);
+    }
+    if has("--projets") || has("--tours") {
+        // read through « | head »: stop quietly when the reader goes away
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
+    if has("--projets") {
+        return projets::projets(&p, &snapshot(&p, now()).0, &args);
+    }
+    if let Some(i) = args.iter().position(|a| a == "--tours") {
+        let titre = args.get(i + 1).cloned().unwrap_or_else(|| "Coordination".into());
+        let jours = args.iter().position(|a| a == "--jours").and_then(|j| args.get(j + 1)).and_then(|s| s.parse().ok()).unwrap_or(3);
+        return projets::tours(&p, &snapshot(&p, now()).0, &titre, jours);
+    }
+    if has("--suite") {
+        return suite(&p, &cfg);
+    }
     if let Some(i) = args.iter().position(|a| a == "--agenda") {
         let file = args.get(i + 1).map(String::as_str);
         if file.is_some() || !p.google.exists() {
@@ -731,45 +1284,43 @@ fn main() {
         if file.is_some() {
             obj(&mut st, "agenda").remove("off");
         }
+        obj(&mut st, "agenda").remove("retry");
         let log = agenda(&p, &mut st, now());
         let _ = save(&p.state, &Value::Object(st));
         println!("{}", if log.is_empty() { "Agenda : rien à changer.".to_string() } else { log.join("\n") });
         return;
     }
-    let out = {
-        let _lk = lock(&p.sdir.join("run.lock")); // one run at a time
-        run(&p, &cfg)
-    };
-    if args.iter().any(|a| a == "--status") {
-        let line = |name: &str, u: &Value, r: i64, day: bool| {
-            let mut l = format!("{name} : {u} %");
-            if r != 0 {
-                l += &format!("  (réinit. {})", if day { quand(r) } else { hm(r) });
+
+    // Nothing to do (fresh numbers, no reset reached): answer at once, no lock, no network.
+    let t = now();
+    let click = has("--frais");
+    let (mut st, changed) = snapshot(&p, t);
+    let mut how = "cache";
+    if !has("--cache") && (changed || reset_due(&st, t) || api_due(&p, &st, t, click)) {
+        match lock_within(&p.sdir.join("run.lock"), LOCK_WAIT) {
+            Some(_lk) => {
+                let (new, called) = work(&p, &cfg, click);
+                st = new;
+                if called {
+                    how = "";
+                }
             }
-            l
-        };
-        println!("{}", line("Session ", &out["s"], out["sr"].as_i64().unwrap_or(0), false));
-        println!("{}", line("Semaine ", &out["w"], out["wr"].as_i64().unwrap_or(0), true));
-        if let Some(e) = out["e"].as_str().filter(|e| !e.is_empty()) {
-            println!("Erreur  : {e}");
+            None => {
+                st = snapshot(&p, now()).0;
+                how = "attente";
+            }
         }
-        if p.google.exists() {
-            let a = Value::Object(load(&p.state))["agenda"].clone();
-            let mut l: Vec<String> = WINDOWS
-                .iter()
-                .filter_map(|(k, _, _)| a[k]["r"].as_i64().map(|r| format!("{} {}", if *k == "five_hour" { "5 h" } else { "semaine" }, quand(r))))
-                .collect();
-            if a["off"] == true {
-                l = vec!["débranché, relance claude-usage --agenda".into()];
-            } else if l.is_empty() {
-                l.push("branché, aucun événement à venir".into());
-            }
-            if let Some(e) = a["err"].as_str() {
-                l.push(format!("erreur : {e}"));
-            }
-            println!("Agenda   : {}", l.join(" | "));
-        }
+    }
+    if !how.is_empty() {
+        note(&p, how, &format!("{}", (now() - num(&st, "t")) as i64), 0.0);
+    }
+    historique(&p, &st);
+    let mut out = line(&st, now());
+    if has("--status") {
+        status(&p, &st, &out);
     } else {
+        // the widget watches this file to see a new number without launching us
+        out["f"] = json!(p.feed.to_string_lossy());
         println!("{out}");
     }
 }
@@ -796,5 +1347,87 @@ mod tests {
         assert_eq!(super::utc(1795532400), "2026-11-24T15:00:00Z");
         let v = super::sha256("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk").unwrap();
         assert_eq!(super::b64url(&v), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"); // RFC 7636 appendix B
+    }
+
+    fn state(v: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn numbers_from_the_windows() {
+        use serde_json::json;
+        let t = 1_000_000.0;
+        let base = json!({"t": 999_000, "last": {"five_hour": {"u": 40.0, "r": 1_010_000}, "seven_day": {"u": 36.0, "r": 1_500_000}}});
+        // same period, higher: taken, and the reset time we already had is kept
+        let mut st = state(base.clone());
+        assert!(super::absorb(&mut st, &state(json!({"t": 999_900, "five_hour": {"u": 43.0, "r": 1_010_030}})), t));
+        assert_eq!(st["last"]["five_hour"], json!({"u": 43.0, "r": 1_010_000}));
+        assert_eq!(st["t"], json!(999_900));
+        // an idle window with a lower number: only the time moves
+        let mut st = state(base.clone());
+        assert!(!super::absorb(&mut st, &state(json!({"t": 999_900, "five_hour": {"u": 12.0, "r": 1_010_000}})), t));
+        assert_eq!(st["last"]["five_hour"]["u"], json!(40.0));
+        // a new period starts lower: taken
+        let mut st = state(base.clone());
+        assert!(super::absorb(&mut st, &state(json!({"t": 999_900, "five_hour": {"u": 1.0, "r": 1_028_000}})), t));
+        assert_eq!(st["last"]["five_hour"], json!({"u": 1.0, "r": 1_028_000}));
+        // older than what the API gave, an earlier period, or a reset already passed: ignored
+        let mut st = state(base.clone());
+        assert!(!super::absorb(&mut st, &state(json!({"t": 998_000, "five_hour": {"u": 90.0, "r": 1_010_000}})), t));
+        assert!(!super::absorb(&mut st, &state(json!({"t": 999_900, "five_hour": {"u": 90.0, "r": 1_001_000}, "seven_day": {"u": 99.0, "r": 999_999}})), t));
+        assert_eq!(st["last"], base["last"]);
+    }
+
+    #[test]
+    fn waits_grow() {
+        use super::Fail;
+        let net = Fail::Net(String::new());
+        assert_eq!((net.wait(1), net.wait(2), net.wait(3), net.wait(9)), (20.0, 40.0, 80.0, 600.0));
+        let rate = Fail::Rate(None);
+        assert_eq!((rate.wait(1), rate.wait(2), rate.wait(5)), (300.0, 600.0, 3600.0));
+        assert_eq!(Fail::Rate(Some(1200.0)).wait(1), 1200.0);
+        assert_eq!(Fail::Token(String::new()).wait(1), 600.0);
+    }
+
+    #[test]
+    fn pace_of_the_calls() {
+        use serde_json::json;
+        let mut st = state(json!({}));
+        assert_eq!(super::fresh(&st, false), 300.0);
+        assert_eq!(super::fresh(&st, true), 60.0);
+        st.insert("calm".into(), json!(5));
+        assert_eq!(super::fresh(&st, false), 900.0);
+        st.remove("calm");
+        super::learn(&mut st, true);
+        super::learn(&mut st, true);
+        assert_eq!((st["pace"].clone(), super::fresh(&st, false)), (json!(1200), 1200.0));
+        super::learn(&mut st, true);
+        assert_eq!(st["pace"], json!(1800));
+        for _ in 0..24 {
+            super::learn(&mut st, false);
+        }
+        assert_eq!((st["pace"].clone(), st["good"].clone()), (json!(1740), json!(0)));
+        st.insert("pace".into(), json!(360));
+        st.insert("good".into(), json!(23));
+        super::learn(&mut st, false);
+        assert!(st.get("pace").is_none() && st.get("good").is_none());
+    }
+
+    #[test]
+    fn line_for_the_widget() {
+        use serde_json::json;
+        let t = 1_000_000.0;
+        let last = json!({"five_hour": {"u": 40.4, "r": 1_010_000}, "seven_day": {"u": 36.0, "r": 999_000}});
+        // failed after the last number: error shown, with the time left before the next try
+        let st = state(json!({"t": 990_000, "tried": 999_990, "next": 1_000_290, "err": "trop de requêtes", "rl": true, "last": last}));
+        let out = super::line(&st, t);
+        assert_eq!((out["ok"].clone(), out["rl"].clone(), out["n"].clone()), (json!(false), json!(true), json!(290)));
+        assert_eq!((out["s"].clone(), out["w"].clone(), out["wr"].clone()), (json!(40), json!(0), json!(0)));
+        assert!(out["e"].as_str().unwrap().starts_with("trop de requêtes, nouvel essai à "));
+        // a number came in since (from a window): no error any more
+        let st = state(json!({"t": 999_995, "tried": 999_990, "next": 1_000_290, "err": "trop de requêtes", "rl": true, "last": last}));
+        let out = super::line(&st, t);
+        assert_eq!((out["ok"].clone(), out["e"].clone(), out["rl"].clone(), out["n"].clone()), (json!(true), json!(""), json!(false), json!(0)));
+        assert_eq!(super::line(&state(json!({})), t)["s"], json!(-1));
     }
 }
