@@ -15,6 +15,8 @@
 - **Température du processeur**, avec un petit thermomètre. Un clic ouvre le tableau de bord des capteurs.
 - **Flèche** : replie les quatre valeurs. Replié, le widget ne lit plus aucun capteur.
 - **Une pastille par fenêtre Claude Code ouverte**, si tu utilises aussi [claude-launcher-kde](https://github.com/glime32/claude-launcher-kde) : pleine = à toi de jouer, anneau = Claude travaille, « ! » = Claude attend ton accord. Au survol, le titre de la conversation ; un clic met la fenêtre au premier plan. Les pastilles restent visibles même replié.
+- **Où part la semaine** : `claude-usage --projets` additionne le coût au prix de l'API de chaque projet d'après les transcriptions de `~/.claude/projects` (lues au fur et à mesure, cache dans `~/.cache/claude-usage/projets.json`) ; `--tours` liste les tours les plus chers ; `--journal` montre l'historique de l'usage.
+- Aides facultatives, utilisées si elles sont installées : `watts-detail` (watts par appli, panneau ouvert seulement) et `capot-ecran`.
 
 <p align="center"><img src="docs/dashboard.png" width="760" alt="tableau de bord des capteurs"></p>
 
