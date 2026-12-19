@@ -300,15 +300,15 @@ PlasmoidItem {
     readonly property color dim: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.35)
     readonly property color track: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.22)
     readonly property real secondary: 0.7       // opacité des textes secondaires du tableau
-    // Anneaux : violet (ton thème #610387, éclairci pour rester visible en trait fin) -> jaune -> rouge.
+    // Anneaux : violet (ton thème #3A3A3E, éclairci pour rester visible en trait fin) -> jaune -> rouge.
     function level(v) {
         return v < 0 ? dim
              : v >= 85 ? "#ff3b4e"
              : v >= 50 ? "#ffcc1a"
-             : "#9a2ee0"
+             : "#EDEDED"
     }
     // Barre : violet du milieu du dégradé des icônes.
-    readonly property color violet: "#7c42ff"
+    readonly property color violet: "#EDEDED"
     // Processeur : violet jusqu'à 60 °C, jaune au-dessus, rouge au-dessus de 73 °C.
     function chaleur(v) {
         return v < 0 ? dim
@@ -616,7 +616,7 @@ PlasmoidItem {
                     width: compact.ring
                     height: width
                     radius: Math.round(width * 0.24)
-                    color: "#61008a"
+                    color: "#3A3A3E"
                 }
                 Image {
                     anchors.centerIn: parent
