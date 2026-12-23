@@ -4,19 +4,24 @@
 
 <p align="center"><a href="README.md">🇬🇧 English version</a></p>
 
-**Un widget pour la barre des tâches KDE Plasma : ton usage de Claude (session de 5 h et limite de la semaine), la consommation du PC en watts et la température du processeur. Et une notification sur le PC et le téléphone quand une limite se réinitialise.**
+**Un widget pour la barre des tâches KDE Plasma : ton usage de Claude et de ChatGPT (session de 5 h et limite de la semaine), le quota d'Antigravity (vide ou pas), la consommation du PC en watts et la température du processeur. Et une notification sur le PC et le téléphone quand une limite se réinitialise.**
 
 <p align="center"><img src="docs/widget-panel.png" width="760" alt="le widget dans la barre"></p>
 
 ## Ce qu'il affiche
 
-- **Anneaux 5h et 7j** : ton usage de Claude sur la session et sur la semaine, les mêmes chiffres que *Paramètres → Utilisation* sur claude.ai. Survole pour voir l'heure de réinitialisation.
-- **Watts** : la consommation de tout le PC, lue sur le compteur RAPL `psys` (marche aussi sur secteur), ou sur la batterie quand le PC est débranché.
+- **Deux anneaux par compte** : fin pour la session de 5 h, épais pour la semaine. Pour Claude, les mêmes chiffres que *Paramètres → Utilisation* sur claude.ai. Survole pour voir l'heure de réinitialisation.
+- **ChatGPT** (limites de Codex) et **Antigravity** sont à côté de Claude. Choisis les comptes avec les boutons « Dans la barre » du panneau ; un clic du milieu sur les anneaux passe d'un seul compte à tous. Google ne donne pas de pourcentage pour Antigravity : l'anneau dit seulement vide ou pas vide, avec la date de retour.
+- **Clic sur les anneaux** : un cadre par compte avec ses remises à zéro, puis où est partie ta semaine de Claude, par projet et par jour.
+- **Couleurs** : celle d'accentuation de ton thème Plasma ; le jaune et le rouge restent pour les alertes. Le texte de l'horloge numérique de KDE, dans la même barre, prend aussi cette couleur.
+- **Watts** : la consommation de tout le PC, lue sur le compteur RAPL `psys` (marche aussi sur secteur), ou sur la batterie quand le PC est débranché. Une valeur impossible n'est jamais affichée.
 - **Température du processeur**, avec un petit thermomètre. Un clic ouvre le tableau de bord des capteurs.
-- **Flèche** : replie les quatre valeurs. Replié, le widget ne lit plus aucun capteur.
+- **Flèche** : replie le tout. Replié, le widget ne lit plus aucun capteur.
 - **Une pastille par fenêtre Claude Code ouverte**, si tu utilises aussi [claude-launcher-kde](https://github.com/glime32/claude-launcher-kde) : pleine = à toi de jouer, anneau = Claude travaille, « ! » = Claude attend ton accord. Au survol, le titre de la conversation ; un clic met la fenêtre au premier plan. Les pastilles restent visibles même replié.
 - **Où part la semaine** : `claude-usage --projets` additionne le coût au prix de l'API de chaque projet d'après les transcriptions de `~/.claude/projects` (lues au fur et à mesure, cache dans `~/.cache/claude-usage/projets.json`) ; `--tours` liste les tours les plus chers ; `--journal` montre l'historique de l'usage.
 - Aides facultatives, utilisées si elles sont installées : `watts-detail` (watts par appli, panneau ouvert seulement) et `capot-ecran`.
+
+<p align="center"><img src="docs/card.png" width="360" alt="un cadre par compte, puis où part la semaine (chiffres inventés)"></p>
 
 <p align="center"><img src="docs/dashboard.png" width="760" alt="tableau de bord des capteurs"></p>
 
@@ -48,6 +53,8 @@ git clone https://github.com/glime32/claude-usage-plasma && cd claude-usage-plas
 
 Ensuite : clic droit sur la barre des tâches → *Ajouter des widgets* → **Usage Claude**.
 
+Les deux autres comptes sont facultatifs. ChatGPT demande `jq` et le [CLI Codex](https://github.com/openai/codex), connecté ; Antigravity demande `jq`, `sqlite3` et `xxd`. Si tu n'en utilises pas un, cache-le dans le panneau.
+
 Pour le téléphone : installe l'appli ntfy, abonne-toi à un topic long et aléatoire, mets-le dans `~/.config/claude-usage/config.json` (`"ntfy_topic"`), puis lance `claude-usage --test`.
 
 ### En option
@@ -69,7 +76,7 @@ Pour le téléphone : installe l'appli ntfy, abonne-toi à un topic long et alé
 
 ## Confidentialité
 
-Tout reste sur ton PC. L'assistant ne parle qu'à Anthropic (les chiffres d'usage), à ton serveur ntfy si tu as mis un topic, et à Google Agenda si tu l'as branché. Le jeton Google est rangé dans `~/.config/claude-usage/google.json`, lisible par toi seul. L'appli ne demande l'accès qu'aux événements des agendas dont tu es propriétaire, et n'écrit, ne déplace ou ne supprime que ses propres événements. Rien n'est envoyé ailleurs. Pour débrancher l'agenda : supprime ce fichier et retire l'appli sur https://myaccount.google.com/permissions.
+Tout reste sur ton PC. Les chiffres de ChatGPT viennent de `codex app-server`, avec sa propre connexion. Pour Antigravity, `plasmoid/tools/usage-antigravity.sh` cherche les refus « quota reached » dans ses conversations sur ce PC : aucun jeton n'est lu, rien n'est envoyé. L'assistant ne parle qu'à Anthropic (les chiffres d'usage), à ton serveur ntfy si tu as mis un topic, et à Google Agenda si tu l'as branché. Le jeton Google est rangé dans `~/.config/claude-usage/google.json`, lisible par toi seul. L'appli ne demande l'accès qu'aux événements des agendas dont tu es propriétaire, et n'écrit, ne déplace ou ne supprime que ses propres événements. Rien n'est envoyé ailleurs. Pour débrancher l'agenda : supprime ce fichier et retire l'appli sur https://myaccount.google.com/permissions.
 
 ## Désinstaller
 

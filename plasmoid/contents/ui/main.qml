@@ -30,15 +30,31 @@ PlasmoidItem {
     function ouvrir(p) {
         if (expanded && panneau === p) { expanded = false; return }
         panneau = p
-        if (p === "claude") chargerProjets()
+        if (p === "claude") { chargerProjets(); gpt.charger(); anti.charger() }
         expanded = true
     }
 
+    // Comptes affichés dans la barre, séparés par des virgules (« deux » : réglage d'avant Antigravity).
+    readonly property var tousComptes: ["claude", "chatgpt", "antigravity"]
+    readonly property var sources: Plasmoid.configuration.source.replace("deux", "claude,chatgpt").split(",")
+    readonly property bool voitClaude: sources.includes("claude")
+    readonly property bool voitGpt: sources.includes("chatgpt")
+    readonly property bool voitAnti: sources.includes("antigravity")
+    function sourceSuivante() {
+        const i = sources.length > 1 ? 0 : tousComptes.indexOf(sources[0]) + 1
+        Plasmoid.configuration.source = i < tousComptes.length ? tousComptes[i] : tousComptes.join(",")
+    }
+    function basculerSource(s) {
+        const l = tousComptes.filter(x => sources.includes(x) !== (x === s))
+        if (l.length) Plasmoid.configuration.source = l.join(",")
+    }
+    Gpt { id: gpt; actif: root.voitGpt }
+    Antigravity { id: anti; actif: root.voitAnti }
+
     // ───────────── Où part la semaine ─────────────
     // claude-usage --projets lancé à l'ouverture du panneau seulement (il ne relit que ce qui
-    // s'est ajouté aux conversations). Double-clic sur les anneaux : le détail sur la page Coordination.
+    // s'est ajouté aux conversations).
     property var projets: null
-    readonly property string pageCompteur: "http://127.0.0.1:47330/#compteur"
     function chargerProjets() { projetsSrc.connectSource(cmd + " --projets --json") }
     function teinte(rgb) {
         if (!rgb) return Qt.rgba(0.45, 0.45, 0.5, 1)
@@ -64,13 +80,11 @@ PlasmoidItem {
     property string error: ""
     property real lastRun: 0
 
-    // K30/OP5b : tant que l'usage est bas, deux petits anneaux serrés, sans chiffres.
-    readonly property bool usageBas: session < 70 && week < 80
-
     function pct(v) { return v < 0 ? "– %" : v + " %" }
     function nombre(v) { return v < 0 ? "–" : String(v) }
     function hour(t) { return new Date(t * 1000).toLocaleTimeString(Qt.locale(), "HH:mm") }
     function day(t) { return new Date(t * 1000).toLocaleString(Qt.locale(), "dddd d MMM 'à' HH:mm") }
+    function jour(t) { return new Date(t * 1000).toLocaleString(Qt.locale(), "ddd d 'à' HH:mm") }
     function age(t, maintenant) {
         const s = maintenant / 1000 - t
         return s < 90 ? "à l'instant"
@@ -84,6 +98,8 @@ PlasmoidItem {
         peindreHorloge()
         lastRun = Date.now()
         exec.connectSource(cmd + (clic ? " --frais" : ""))
+        if (clic && voitGpt) gpt.charger("--frais")
+        if (clic && voitAnti) anti.charger()
     }
 
     // Les fenêtres Claude déposent leurs chiffres dans un petit fichier. On le relit toutes les
@@ -141,16 +157,22 @@ PlasmoidItem {
     // psys = compteur d'énergie de toute la plateforme (précis, marche aussi sur secteur,
     // mais lisible seulement si autorisé). Sinon : batterie (vraie conso totale quand on est sur batterie).
     readonly property string psysPath: "/sys/class/powercap/intel-rapl:1/energy_uj"
+    readonly property string pucePath: "/sys/class/powercap/intel-rapl:0/energy_uj"
     readonly property string batPath: "/sys/class/power_supply/BAT0/uevent"
-    readonly property string powerCmd: "cat " + batPath + " " + psysPath
+    readonly property string powerCmd: "cat " + batPath + " " + psysPath + " " + pucePath
     property bool xhrOk: true        // lecture directe dans plasmashell (QML_XHR_ALLOW_FILE_READ=1)
     property bool psysOk: true
     property real psysRetryAt: 0
     property real lastE: -1
+    property real lastPuce: -1
     property real lastT: 0
+    property int refus: 0            // mesures impossibles à la suite
+    property real releveAt: 0
+    property bool releveOuvert: false
+    property bool enCharge: false
     property real ema: -1
     property real watts: -1          // valeur affichée
-    property string powerSource: ""  // "psys" | "battery" | "ac"
+    property string powerSource: ""  // "psys" | "battery" | "fige" | "ac"
     property real wattsPeak: -1
     property real wattsPeakAt: 0
 
@@ -166,23 +188,44 @@ PlasmoidItem {
         if (watts < 0 || Math.abs(ema - watts) >= (ema < 10 ? 0.2 : 1)) watts = ema
     }
 
-    function onPower(psysText, batText) {
-        const now = Date.now()
-        const e = psysText ? Number(psysText) : NaN
-        if (!isNaN(e)) {
+    // Faux : prendre la batterie à la place. Par périodes psys n'avance presque plus (0,1 W pendant un anime
+    // le 22/12, moins que la puce seule) : une valeur impossible (sous 2 W, sous la puce, au-dessus de 100 W)
+    // n'est jamais montrée.
+    function onPsys(now, psysText, puceText) {
+        const dt = (now - lastT) * 1000
+        const e = psysText ? Number(psysText) : -1
+        const p = puceText ? Number(puceText) : -1
+        const suite = lastE >= 0 && e >= lastE && dt > 0 && dt < 1e7
+        const w = (e - lastE) / dt
+        const puce = lastPuce >= 0 && p >= lastPuce ? (p - lastPuce) / dt : 0
+        lastE = e; lastPuce = p; lastT = now
+        if (e < 0) return false
+        if (!suite) return refus === 0
+        if (w >= 2 && w >= puce && w <= 100) {
+            if (releveOuvert) { releveOuvert = false; releve.connectSource(detailCmd + " --releve repris") }
+            refus = 0
             powerSource = "psys"
-            if (lastE >= 0 && e >= lastE && now - lastT < 10000) push((e - lastE) / ((now - lastT) * 1000))
-            lastE = e; lastT = now
-            return
+            push(w)
+            return true
         }
-        lastE = -1
+        refus++
+        if (refus === 3 && now - releveAt > 600000) {
+            releveAt = now
+            releveOuvert = true
+            releve.connectSource(detailCmd + " --releve refus")
+        }
+        return refus < 3 && watts >= 0
+    }
+
+    function onBattery(batText) {
         const st = (batText.match(/POWER_SUPPLY_STATUS=(.*)/) || [])[1]
         const p = Number((batText.match(/POWER_SUPPLY_POWER_NOW=(\d+)/) || [])[1])
+        enCharge = st === "Charging"
         if (st === "Discharging" && p > 0) {
             powerSource = "battery"
             push(p / 1e6)
         } else {
-            powerSource = "ac"
+            powerSource = refus > 0 ? "fige" : "ac"
             ema = -1
             watts = -1
         }
@@ -202,7 +245,7 @@ PlasmoidItem {
     function readBattery() {
         readFile(batPath, b => {
             if (!b) { xhrOk = false; return }  // lecture directe interdite : on passe au mode « cat »
-            onPower("", b)
+            onBattery(b)
         })
     }
 
@@ -211,10 +254,10 @@ PlasmoidItem {
         if (xhrPending > 0) { xhrOk = false; return }
         if (psysOk || Date.now() >= psysRetryAt) {
             readFile(psysPath, t => {
-                if (t) { psysOk = true; onPower(t, ""); return }
-                psysOk = false
-                psysRetryAt = Date.now() + 30000
-                readBattery()
+                const lu = Date.now()
+                psysOk = !!t
+                if (!t) psysRetryAt = lu + 30000
+                readFile(pucePath, u => { if (!onPsys(lu, t, u)) readBattery() })
             })
         } else {
             readBattery()
@@ -267,7 +310,7 @@ PlasmoidItem {
             c.push({ t: a.n + (a.k > 1 ? " ×" + a.k : ""), nom: true })
             c.push({ t: fmtPct(a.cpu), nom: false })
             c.push({ t: a.gpu > 0 ? fmtPct(a.gpu) : "–", nom: false })
-            c.push({ t: "≈ " + fmtPart(a.w), nom: false })
+            c.push({ t: a.w === null ? "–" : "≈ " + fmtPart(a.w), nom: false })
         }
         return c
     }
@@ -298,34 +341,40 @@ PlasmoidItem {
 
     // ───────────── Couleurs ─────────────
     readonly property color dim: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.35)
-    readonly property color track: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.22)
+    readonly property color discret: Kirigami.Theme.disabledTextColor  // remises à zéro et notes : plus sombre que les titres
     readonly property real secondary: 0.7       // opacité des textes secondaires du tableau
-    // Anneaux : violet (ton thème #3A3A3E, éclairci pour rester visible en trait fin) -> jaune -> rouge.
+    // Rien d'écrit en dur (règle du 23/12) : les dessins prennent la couleur du thème (rouge, bleu, blanc ou violet),
+    // comme les chiffres posés à côté d'une icône dans la barre ; le blanc du texte reste pour les cartes et l'intérieur
+    // des anneaux. Les alertes gardent les leurs.
+    readonly property color dessin: Kirigami.Theme.highlightColor
+    readonly property color texte: Kirigami.Theme.textColor
+    readonly property color track: Qt.alpha(dessin, 0.25)
+    // « l'heure aussi » à la couleur du thème (23/12)
+    readonly property color heure: Kirigami.Theme.highlightColor
+    onHeureChanged: peindreHorloge()
     function level(v) {
         return v < 0 ? dim
-             : v >= 85 ? "#ff3b4e"
-             : v >= 50 ? "#ffcc1a"
-             : "#EDEDED"
+             : v >= 85 ? Kirigami.Theme.negativeTextColor
+             : v >= 50 ? Kirigami.Theme.neutralTextColor
+             : dessin
     }
-    // Barre : violet du milieu du dégradé des icônes.
-    readonly property color violet: "#EDEDED"
-    // Processeur : violet jusqu'à 60 °C, jaune au-dessus, rouge au-dessus de 73 °C.
+    // Processeur : couleur du texte jusqu'à 60 °C, jaune au-dessus, rouge au-dessus de 73 °C.
     function chaleur(v) {
         return v < 0 ? dim
              : v > 73 ? Kirigami.Theme.negativeTextColor
              : v > 60 ? Kirigami.Theme.neutralTextColor
-             : violet
+             : texte
     }
-    // Les logos (éclair, thermomètre) gardent le vert / jaune / rouge ; les textes restent violets.
     readonly property color eclair: watts < 0 ? dim
         : watts >= 18 ? Kirigami.Theme.negativeTextColor
         : watts >= 8 ? Kirigami.Theme.neutralTextColor
-        : Kirigami.Theme.positiveTextColor
+        : dessin
+    readonly property color chiffreWatts: watts >= 0 && watts < 8 ? texte : eclair
     function thermometre(v) {
         return v < 0 ? dim
              : v > 73 ? Kirigami.Theme.negativeTextColor
              : v > 60 ? Kirigami.Theme.neutralTextColor
-             : Kirigami.Theme.positiveTextColor
+             : dessin
     }
 
     // Horloge de KDE (compilée, sans réglage de couleur) : on repeint ses textes dans la
@@ -346,7 +395,7 @@ PlasmoidItem {
     function peindre(item) {
         for (let i = 0; i < item.children.length; i++) {
             const c = item.children[i]
-            if (c instanceof Text) c.color = violet
+            if (c instanceof Text) c.color = heure
             peindre(c)
         }
     }
@@ -376,9 +425,11 @@ PlasmoidItem {
     property real bulleVue: 0
     readonly property string majTexte: (updated ? "Relevé " + age(updated, bulleVue) : "")
         + (error ? (updated ? " · " : "Erreur : ") + error : "")
+    readonly property string pasMesurable: enCharge ? "Pas mesurable en charge" : "Pas mesurable sur secteur"
     readonly property string bulleWatts:
         (powerSource === "psys" ? "Capteur psys (toute la machine)"
-         : powerSource === "battery" ? "Batterie (conso totale)"
+         : powerSource === "battery" ? "Batterie (conso totale)" + (refus > 0 ? ", capteur psys figé" : "")
+         : powerSource === "fige" ? pasMesurable + " : le capteur de la machine est figé"
          : "Sur secteur, capteur psys non autorisé")
         + (wattsPeak >= 0 ? "\nPic : " + fmtW(wattsPeak) + " à " + temps.hour(wattsPeakAt) : "")
         + "\nClic : ce qui consomme"
@@ -387,15 +438,26 @@ PlasmoidItem {
         + "Clic : tableau de bord des capteurs"
     readonly property string bulleSession:
         (sessionReset ? "Réinitialisée à " + hour(sessionReset) + "\n" : "") + (majTexte ? majTexte + "\n" : "")
-        + "Clic : actualiser l'usage Claude"
+        + bulleClic
     readonly property string bulleSemaine:
         (weekReset ? "Réinitialisée " + day(weekReset) + "\n" : "") + (majTexte ? majTexte + "\n" : "")
-        + "Clic : actualiser l'usage Claude"
+        + bulleClic
+    readonly property string bulleClic: "Clic : actualiser et voir le détail\nClic du milieu : un seul compte, ou tous"
+    function bulleGpt(reset) {
+        return [reset, gpt.updated ? "Relevé " + age(gpt.updated, bulleVue) : "", gpt.ok ? "" : "Pas de réponse de Codex", bulleClic]
+            .filter(Boolean).join("\n")
+    }
+    function motAnti(g) { return g.nom + " : " + (g.vide ? "vide, de retour " + day(g.retour) : "pas vide") }
+    readonly property string bulleAnti: anti.groupes.map(motAnti)
+        .concat(anti.ok ? "Lu dans tes conversations, sans pourcentage" : "Rien de connu", bulleClic).join("\n")
     readonly property string bulleCapot: capotEcran
         ? "Capot fermé : le PC reste allumé, écran éteint.\nClic : remettre la mise en veille"
         : "Capot fermé : le PC se met en veille.\nClic : garder le PC allumé, écran éteint seulement"
     readonly property string bulleFleche: collapsed
-        ? "Session (5 h) : " + pct(session) + "\nSemaine : " + pct(week) + (majTexte ? "\n" + majTexte : "")
+        ? [voitClaude && "Claude : " + pct(session) + " sur 5 h, " + pct(week) + " de la semaine",
+           voitGpt && "ChatGPT : " + pct(gpt.session) + " sur 5 h, " + pct(gpt.week) + " de la semaine",
+           voitAnti && anti.gemini && "Antigravity : " + motAnti(anti.gemini),
+           voitClaude && majTexte].filter(Boolean).join("\n")
           + "\nClic : afficher (et actualiser) l'usage, les watts, la température et le capot"
         : "Clic : cacher l'usage, les watts, la température et le capot"
 
@@ -404,49 +466,6 @@ PlasmoidItem {
     toolTipMainText: ""
     toolTipSubText: ""
     toolTipTextFormat: Text.PlainText
-
-    // Anneau de progression (dessiné une fois, redessiné seulement si la valeur change).
-    component Ring: Item {
-        id: g
-        property int value: -1
-        property string label
-        property color color
-        property color trackColor
-        property color labelColor
-        readonly property real stroke: Math.max(2, Math.round(width / 8))
-        readonly property real r: (width - stroke) / 2
-
-        Shape {
-            anchors.fill: parent
-            preferredRendererType: Shape.CurveRenderer
-            ShapePath {
-                strokeColor: g.trackColor
-                strokeWidth: g.stroke
-                fillColor: "transparent"
-                PathAngleArc { centerX: g.width / 2; centerY: g.height / 2; radiusX: g.r; radiusY: g.r; startAngle: 0; sweepAngle: 360 }
-            }
-            ShapePath {
-                strokeColor: g.value > 0 ? g.color : "transparent"
-                strokeWidth: g.stroke
-                fillColor: "transparent"
-                capStyle: ShapePath.RoundCap
-                PathAngleArc {
-                    centerX: g.width / 2; centerY: g.height / 2; radiusX: g.r; radiusY: g.r
-                    startAngle: -90
-                    sweepAngle: 3.6 * Math.min(100, Math.max(0, g.value))
-                }
-            }
-        }
-        Text {
-            anchors.centerIn: parent
-            text: g.label
-            color: g.labelColor
-            font.pixelSize: Math.max(7, Math.round(g.width * g.taille))
-            font.weight: Font.Bold
-            font.features: ({ "tnum": 1 })
-        }
-        property real taille: 0.4
-    }
 
     component Bolt: Shape {
         id: b
@@ -478,8 +497,15 @@ PlasmoidItem {
         Layout.preferredWidth: Layout.minimumWidth
         Layout.maximumWidth: Layout.minimumWidth
         Layout.fillHeight: true
-        onClicked: { root.refresh(true); root.ouvrir("claude") }
-        onDoubleClicked: { root.expanded = false; Qt.openUrlExternally(root.pageCompteur) }
+        acceptedButtons: Qt.LeftButton | Qt.MiddleButton
+        onClicked: mouse => {
+            if (mouse.button === Qt.MiddleButton) { root.sourceSuivante(); return }
+            root.refresh(true)
+            root.ouvrir("claude")
+        }
+        onDoubleClicked: mouse => {
+            if (mouse.button === Qt.MiddleButton) { root.sourceSuivante(); return }
+        }
 
         // Les watts et la température changent souvent : largeur réservée au plus juste
         // (« 8,8 W » ou « 88 W », « 88 °C »), pour que la barre ne bouge pas à chaque mesure.
@@ -500,7 +526,7 @@ PlasmoidItem {
             // Toute la hauteur de la barre : sinon, replié, la flèche (seul élément visible,
             // sans hauteur propre) aurait une zone de clic de 0 px.
             height: parent.height
-            spacing: Kirigami.Units.largeSpacing + Kirigami.Units.smallSpacing  // même écart qu'entre les icônes de la barre
+            spacing: Kirigami.Settings.tabletMode ? Kirigami.Units.largeSpacing + Kirigami.Units.smallSpacing : Kirigami.Units.largeSpacing
 
             // Watts et température : leur clic ouvre leur panneau (pas l'actualisation Claude).
             MouseArea {
@@ -529,6 +555,7 @@ PlasmoidItem {
             MouseArea {
                 visible: compact.unfolded
                 Layout.fillHeight: true
+                Layout.leftMargin: -Kirigami.Units.smallSpacing  // les watts gardent déjà une réserve à droite
                 Layout.preferredWidth: tRow.implicitWidth
                 onClicked: root.ouvrir("temps")
                 Bulle { mainText: "Processeur : " + temps.fmt(temps.shown); subText: root.bulleTemps }
@@ -547,60 +574,54 @@ PlasmoidItem {
                         px: compact.px
                         text: temps.fmt(temps.shown)
                         Layout.preferredWidth: Math.max(Math.ceil(mT.advanceWidth), implicitWidth)
-                        color: root.chaleur(temps.shown)
+                        color: root.thermometre(temps.shown)
                     }
                 }
             }
 
             // 5 h et 7 j : leur clic tombe sur le clic général (actualiser l'usage Claude).
             RowLayout {
-                id: usage
                 visible: compact.unfolded
                 Layout.fillHeight: true
-                spacing: root.usageBas ? Math.round(Kirigami.Units.smallSpacing / 2) : row.spacing
+                spacing: row.spacing
 
-                Item {
+                Compteurs {
+                    visible: root.voitClaude
                     Layout.fillHeight: true
-                    Layout.preferredWidth: sRow.implicitWidth
-                    Bulle { mainText: "Session (5 h) : " + root.pct(root.session); subText: root.bulleSession }
-                    RowLayout {
-                        id: sRow
-                        anchors.centerIn: parent
-                        spacing: Kirigami.Units.smallSpacing
-                        opacity: root.stale && root.vieux ? 0.55 : 1
-                        Ring {
-                            Layout.preferredWidth: compact.ring
-                            Layout.preferredHeight: Layout.preferredWidth
-                            value: root.session; label: root.usageBas ? root.nombre(root.session) : "5h"
-                            taille: root.usageBas ? 0.48 : 0.4
-                            color: root.level(root.session); trackColor: root.track; labelColor: Kirigami.Theme.textColor
-                        }
-                        Value { visible: !root.usageBas; px: compact.px; text: root.pct(root.session); color: root.session < 0 ? root.dim : root.violet }
-                    }
+                    widget: root; nom: "Claude"
+                    logo: "../icons/claude.svg"; avecLogo: serre
+                    serre: root.sources.length > 1
+                    ring: compact.ring; px: compact.px; ecart: row.spacing
+                    session: root.session; week: root.week
+                    bulleSession: root.bulleSession; bulleSemaine: root.bulleSemaine
+                    perime: root.stale && root.vieux
                 }
-
-                Item {
+                Compteurs {
+                    visible: root.voitGpt
                     Layout.fillHeight: true
-                    Layout.preferredWidth: sem.implicitWidth
-                    Bulle { mainText: "Semaine : " + root.pct(root.week); subText: root.bulleSemaine }
-                    RowLayout {
-                        id: sem
-                        anchors.centerIn: parent
-                        spacing: Kirigami.Units.smallSpacing
-                        opacity: root.stale && root.vieux ? 0.55 : 1
-                        Ring {
-                            Layout.preferredWidth: compact.ring
-                            Layout.preferredHeight: Layout.preferredWidth
-                            value: root.week; label: root.usageBas ? root.nombre(root.week) : "7j"
-                            taille: root.usageBas ? 0.48 : 0.4
-                            color: root.level(root.week); trackColor: root.track; labelColor: Kirigami.Theme.textColor
-                        }
-                        Value { visible: !root.usageBas; px: compact.px; text: root.pct(root.week); color: root.week < 0 ? root.dim : root.violet }
-                    }
+                    widget: root; nom: "ChatGPT"
+                    logo: "../icons/chatgpt.svg"; avecLogo: true
+                    serre: root.sources.length > 1
+                    ring: compact.ring; px: compact.px; ecart: row.spacing
+                    session: gpt.session; week: gpt.week
+                    bulleSession: root.bulleGpt(gpt.sessionReset ? "Réinitialisée à " + root.hour(gpt.sessionReset) : "")
+                    bulleSemaine: root.bulleGpt(gpt.weekReset ? "Réinitialisée " + root.day(gpt.weekReset) : "")
+                    perime: !gpt.ok
+                }
+                Compteurs {
+                    visible: root.voitAnti
+                    Layout.fillHeight: true
+                    widget: root; nom: "Antigravity"
+                    logo: "../icons/antigravity.svg"; avecLogo: true
+                    serre: true; unSeul: true
+                    ring: compact.ring; px: compact.px; ecart: row.spacing
+                    week: anti.gemini && anti.gemini.vide ? 100 : -1
+                    bulleSemaine: root.bulleAnti
+                    perime: !anti.ok
                 }
             }
 
-            // Capot fermé = écran éteint seulement. Allumé : pastille violette pleine.
+            // Capot fermé = écran éteint seulement. Allumé : pastille pleine.
             MouseArea {
                 visible: compact.unfolded
                 Layout.fillHeight: true
@@ -616,16 +637,14 @@ PlasmoidItem {
                     width: compact.ring
                     height: width
                     radius: Math.round(width * 0.24)
-                    color: "#3A3A3E"
+                    color: root.track
                 }
-                Image {
+                Teinte {
                     anchors.centerIn: parent
-                    width: Math.round(compact.ring * (root.capotEcran ? 0.78 : 0.95))
+                    width: root.capotEcran ? Math.round(compact.ring * 0.78) : Kirigami.Units.iconSizes.smallMedium
                     height: width
-                    sourceSize: Qt.size(96, 96)
-                    smooth: true
-                    mipmap: true
-                    source: root.capotEcran ? "../icons/portable-barre-blanc.svg" : "../icons/portable-barre.png"
+                    color: root.dessin
+                    source: "../icons/portable-barre-blanc.svg"
                     opacity: root.capotOccupe ? 0.5 : 1
                 }
             }
@@ -634,7 +653,7 @@ PlasmoidItem {
             // donc un 2e clic au même endroit les ré-affiche. ‹ = afficher, › = cacher.
             MouseArea {
                 Layout.fillHeight: true
-                Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                Layout.preferredWidth: Kirigami.Settings.tabletMode ? Kirigami.Units.iconSizes.small : 10
                 onClicked: root.toggleCollapsed()
                 Bulle { mainText: "Usage Claude"; subText: root.bulleFleche }
                 Kirigami.Icon {
@@ -735,12 +754,12 @@ PlasmoidItem {
                 Num {
                     text: root.fmtW(root.watts)
                     font.pixelSize: Kirigami.Units.gridUnit * 2
-                    color: root.eclair
+                    color: root.chiffreWatts
                 }
                 ColumnLayout {
                     spacing: 0
                     Layout.fillWidth: true
-                    Kirigami.Heading { level: 4; text: root.powerSource === "battery" ? "Batterie (conso totale)" : "Toute la machine" }
+                    Kirigami.Heading { level: 4; text: root.powerSource === "battery" ? "Batterie (conso totale)" : root.powerSource === "fige" ? root.pasMesurable : "Toute la machine" }
                     PlasmaComponents.Label {
                         text: root.wattsPeak >= 0 ? "Pic : " + root.fmtW(root.wattsPeak) + " à " + temps.hour(root.wattsPeakAt) : ""
                         opacity: root.secondary
@@ -802,7 +821,8 @@ PlasmoidItem {
                     }
                 }
                 PlasmaComponents.Label {
-                    text: "Watts estimés : part du temps processeur × watts "
+                    text: root.detail && root.detail.puce_figee ? "Compteurs de la puce figés : watts pas mesurables en ce moment."
+                        : "Watts estimés : part du temps processeur × watts "
                         + (root.puceDetaillee ? "des cœurs, part du temps graphique × watts de la partie graphique." : "de la puce.")
                     opacity: root.secondary
                     font: Kirigami.Theme.smallFont
@@ -961,30 +981,40 @@ PlasmoidItem {
                 return r.reverse()
             }
 
-            Kirigami.Heading { level: 4; text: "Claude : où part ta semaine" }
             RowLayout {
-                spacing: Kirigami.Units.gridUnit * 2
+                Layout.fillWidth: true
+                PlasmaComponents.Label { text: "Dans la barre"; opacity: root.secondary; Layout.fillWidth: true }
                 Repeater {
-                    model: [{ t: "Semaine", v: root.week }, { t: "5 h", v: root.session }]
-                    ColumnLayout {
+                    model: [{ t: "Claude", s: "claude" }, { t: "ChatGPT", s: "chatgpt" }, { t: "Antigravity", s: "antigravity" }]
+                    PlasmaComponents.ToolButton {
                         required property var modelData
-                        spacing: 0
-                        PlasmaComponents.Label { text: modelData.t; opacity: root.secondary }
-                        PlasmaComponents.Label {
-                            text: root.pct(modelData.v)
-                            font.pixelSize: Kirigami.Units.gridUnit * 2
-                            font.weight: Font.DemiBold
-                            font.features: ({ "tnum": 1 })
-                            color: modelData.v < 0 ? root.dim : root.violet
-                        }
+                        text: modelData.t
+                        down: root.sources.includes(modelData.s)
+                        onClicked: root.basculerSource(modelData.s)
                     }
                 }
             }
+            Quotas {
+                texte: root.texte
+                discret: root.discret
+                Layout.fillWidth: true
+                Layout.topMargin: Kirigami.Units.smallSpacing
+                comptes: [{ nom: "Claude", quotas: [
+                              { t: "semaine", v: root.pct(root.week), r: root.weekReset ? root.jour(root.weekReset) : "" },
+                              { t: "5 h", v: root.pct(root.session), r: root.sessionReset ? root.hour(root.sessionReset) : "" }] },
+                          { nom: "ChatGPT", quotas: [
+                              { t: "semaine", v: root.pct(gpt.week), r: gpt.weekReset ? root.jour(gpt.weekReset) : "" },
+                              { t: "5 h", v: root.pct(gpt.session), r: gpt.sessionReset ? root.hour(gpt.sessionReset) : "" }] },
+                          { nom: "Antigravity", quotas: anti.groupes.map((g, i) => (
+                              { t: i ? "autres" : "Gemini", v: g.vide ? "Vide" : "OK", vide: g.vide, r: g.vide ? root.jour(g.retour) : "" })) }]
+            }
+            Kirigami.Heading { level: 4; text: "Claude : où part ta semaine"; font.weight: Font.Bold; Layout.topMargin: Kirigami.Units.gridUnit * 0.8 }
             PlasmaComponents.Label {
                 Layout.fillWidth: true
-                wrapMode: Text.WordWrap
-                opacity: root.secondary
-                text: !colC.p ? "Calcul…" : Math.round(colC.p.semaine.u) + " % de la semaine utilisés depuis " + root.day(colC.p.semaine.debut) + " · 1 point = 1 % de ta semaine"
+                elide: Text.ElideRight
+                color: root.discret
+                font: Kirigami.Theme.smallFont
+                text: !colC.p ? "Calcul…" : "Depuis " + root.day(colC.p.semaine.debut) + " · 1 point = 1 % de ta semaine"
             }
             Kirigami.Heading { level: 5; text: "Par projet"; Layout.topMargin: Kirigami.Units.smallSpacing }
             Repeater {
@@ -1062,8 +1092,9 @@ PlasmoidItem {
                 }
             }
             PlasmaComponents.Label {
-                text: "Double-clic sur les anneaux : le détail complet (page Coordination)."
-                opacity: root.secondary
+                text: "Clic du milieu sur les anneaux : un seul compte, ou tous."
+                Layout.topMargin: Kirigami.Units.largeSpacing
+                color: root.discret
                 font: Kirigami.Theme.smallFont
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap
@@ -1097,10 +1128,16 @@ PlasmoidItem {
         interval: 2000
         connectedSources: root.xhrOk || root.collapsed ? [] : [root.powerCmd]
         onNewData: (source, data) => {
-            const out = (data["stdout"] || "").trim()
-            const last = out.slice(out.lastIndexOf("\n") + 1)
-            root.onPower(/^\d+$/.test(last) ? last : "", out)
+            const out = data["stdout"] || ""
+            const c = out.split("\n").filter(l => /^\d+$/.test(l))
+            if (!root.onPsys(Date.now(), c.length === 2 ? c[0] : "", c[1])) root.onBattery(out)
         }
+    }
+
+    P5Support.DataSource {
+        id: releve
+        engine: "executable"
+        onNewData: source => disconnectSource(source)
     }
 
     // Détail des watts : un lancement de watts-detail toutes les 2 s, panneau watts ouvert seulement.

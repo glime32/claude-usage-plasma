@@ -4,19 +4,24 @@
 
 <p align="center"><a href="README.fr.md">🇫🇷 Version française</a></p>
 
-**A KDE Plasma panel widget that shows your Claude usage (5-hour session and weekly limit), the laptop's power draw in watts and the CPU temperature, plus reset notifications on your PC and your phone.**
+**A KDE Plasma panel widget that shows your Claude and ChatGPT usage (5-hour session and weekly limit), whether your Antigravity quota is empty, the laptop's power draw in watts and the CPU temperature, plus reset notifications on your PC and your phone.**
 
 <p align="center"><img src="docs/widget-panel.png" width="760" alt="widget in the panel"></p>
 
 ## What it shows
 
-- **5h ring and 7j ring**: your Claude session and weekly usage, the same numbers as *Settings → Usage* on claude.ai. Hover for the exact reset time.
-- **Watts**: the whole laptop's power draw, from the RAPL `psys` counter (works on AC too), or from the battery when unplugged.
+- **Two rings per account**: thin for the 5-hour session, thick for the week. For Claude, the same numbers as *Settings → Usage* on claude.ai. Hover for the exact reset time.
+- **ChatGPT** (Codex limits) and **Antigravity** sit next to Claude. Pick the accounts with the "Dans la barre" buttons of the panel; a middle click on the rings switches between one account and all of them. Google gives no percentage for Antigravity, so the ring only says empty or not empty, with the date it comes back.
+- **Click the rings**: one frame per account with its reset times, then where your Claude week went, per project and per day.
+- **Colors** follow the accent color of your Plasma theme; yellow and red are kept for alerts. The text of the KDE digital clock on the same panel is repainted in that color too.
+- **Watts**: the whole laptop's power draw, from the RAPL `psys` counter (works on AC too), or from the battery when unplugged. A value that makes no sense is never shown.
 - **CPU temperature** with a small thermometer. Click it to open a sensor dashboard.
-- **Arrow**: folds the four values away. Folded, the widget reads no sensor at all.
+- **Arrow**: folds everything away. Folded, the widget reads no sensor at all.
 - **One dot per open Claude Code window**, if you also use [claude-launcher-kde](https://github.com/glime32/claude-launcher-kde): filled = your turn, ring = Claude is working, "!" = Claude waits for your approval. Hover for the conversation title; click to bring the window to front. Dots stay visible when folded.
 - **Where the week goes**: `claude-usage --projets` adds up the API-price cost of each project from the transcripts in `~/.claude/projects` (read incrementally, cached in `~/.cache/claude-usage/projets.json`); `--tours` lists the costliest turns; `--journal` shows the usage history.
 - Optional helpers, used when they are installed: `watts-detail` (power per app, panel open only) and `capot-ecran`.
+
+<p align="center"><img src="docs/card.png" width="360" alt="one frame per account, then where the week went (made-up numbers)"></p>
 
 <p align="center"><img src="docs/dashboard.png" width="760" alt="sensor dashboard"></p>
 
@@ -48,6 +53,8 @@ git clone https://github.com/glime32/claude-usage-plasma && cd claude-usage-plas
 
 Then right-click the panel → *Add widgets* → **Usage Claude**.
 
+The two other accounts are optional. ChatGPT needs `jq` and the [Codex CLI](https://github.com/openai/codex), logged in; Antigravity needs `jq`, `sqlite3` and `xxd`. If you don't use one, hide it in the panel.
+
 For phone notifications, install the ntfy app, subscribe to a long random topic, put it in `~/.config/claude-usage/config.json` (`"ntfy_topic"`), then run `claude-usage --test`.
 
 ### Optional
@@ -69,7 +76,7 @@ For phone notifications, install the ntfy app, subscribe to a long random topic,
 
 ## Privacy
 
-Everything stays on your PC. The helper only talks to Anthropic (the usage numbers), to your ntfy server if you set a topic, and to Google Calendar if you connected it. The Google token is kept in `~/.config/claude-usage/google.json`, readable by you only. The app only asks for access to events on calendars you own, and only writes, moves or deletes its own events. Nothing is sent anywhere else. To disconnect the calendar: delete that file and remove the app at https://myaccount.google.com/permissions.
+Everything stays on your PC. ChatGPT numbers come from `codex app-server`, which uses its own login. For Antigravity, `plasmoid/tools/usage-antigravity.sh` looks for the "quota reached" refusals in its conversations on this PC: no token is read and nothing is sent. The helper only talks to Anthropic (the usage numbers), to your ntfy server if you set a topic, and to Google Calendar if you connected it. The Google token is kept in `~/.config/claude-usage/google.json`, readable by you only. The app only asks for access to events on calendars you own, and only writes, moves or deletes its own events. Nothing is sent anywhere else. To disconnect the calendar: delete that file and remove the app at https://myaccount.google.com/permissions.
 
 ## Uninstall
 
