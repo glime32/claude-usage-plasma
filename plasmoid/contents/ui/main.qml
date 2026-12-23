@@ -358,24 +358,20 @@ PlasmoidItem {
              : v >= 50 ? Kirigami.Theme.neutralTextColor
              : dessin
     }
-    // Processeur : couleur du texte jusqu'à 60 °C, jaune au-dessus, rouge au-dessus de 73 °C.
-    function chaleur(v) {
-        return v < 0 ? dim
-             : v > 73 ? Kirigami.Theme.negativeTextColor
-             : v > 60 ? Kirigami.Theme.neutralTextColor
-             : texte
-    }
-    readonly property color eclair: watts < 0 ? dim
-        : watts >= 18 ? Kirigami.Theme.negativeTextColor
-        : watts >= 8 ? Kirigami.Theme.neutralTextColor
-        : dessin
-    readonly property color chiffreWatts: watts >= 0 && watts < 8 ? texte : eclair
-    function thermometre(v) {
-        return v < 0 ? dim
-             : v > 73 ? Kirigami.Theme.negativeTextColor
-             : v > 60 ? Kirigami.Theme.neutralTextColor
-             : dessin
-    }
+    // Watts et températures (ses mots du 23/12) : vert en bas, jaune au milieu, rouge seulement en haut, quel que soit le
+    // capteur. Couleurs fixes : dans le thème rouge, le « vert » de Plasma est rose et son rouge d'alerte est celui du
+    // thème. Seuils des températures : contents/code/sensors.sh, un couple par capteur ; watts : ici.
+    readonly property color vert: "#2ecc71"
+    readonly property color jaune: "#ffbe3c"
+    readonly property color rouge: "#ff4b2b"
+    readonly property color fondAlerte: "#a80f1f"   // dans la barre, l'alerte est une pastille pleine à texte blanc
+    readonly property var seuilsWatts: [8, 18]
+    readonly property var capteurCpu: temps.sensors.find(s => s.path === temps.cpuPath) ?? ({ warn: Infinity, hot: Infinity })
+    function chaleur(v, tiede, chaud) { return v < 0 ? dim : v > chaud ? rouge : v > tiede ? jaune : vert }
+    readonly property bool wattsHauts: watts > seuilsWatts[1]
+    readonly property bool cpuChaud: temps.shown > capteurCpu.hot && temps.ready
+    readonly property color eclair: chaleur(watts, seuilsWatts[0], seuilsWatts[1])
+    function thermometre(v) { return chaleur(v, capteurCpu.warn, capteurCpu.hot) }
 
     // Horloge de KDE (compilée, sans réglage de couleur) : on repeint ses textes dans la
     // barre, comme Panel Colorizer, mais sans minuterie ni processus. Le calendrier qui
@@ -401,14 +397,6 @@ PlasmoidItem {
     }
     Connections { target: root.grille; function onChildrenChanged() { horlogeTimer.restart() } }
     Timer { id: horlogeTimer; interval: 2000; onTriggered: root.peindreHorloge() }
-    function heat(v, warn, hot) {
-        return v < 0 ? dim
-             : v >= hot ? Kirigami.Theme.negativeTextColor
-             : v >= warn ? Kirigami.Theme.neutralTextColor
-             : Kirigami.Theme.positiveTextColor
-    }
-    // Dans le tableau, un chiffre normal reste en couleur de texte ; seul le chaud se colore.
-    function textHeat(v, warn, hot) { return v < 0 ? dim : v >= warn ? heat(v, warn, hot) : Kirigami.Theme.textColor }
 
     // ───────────── Capot fermé = écran éteint seulement ─────────────
     readonly property string capotCmd: '"$HOME/.local/bin/capot-ecran"'
@@ -535,6 +523,7 @@ PlasmoidItem {
                 Layout.preferredWidth: wRow.implicitWidth
                 onClicked: root.ouvrir("watts")
                 Bulle { mainText: "Consommation : " + root.fmtW(root.watts); subText: root.bulleWatts }
+                Pastille { de: wRow; visible: root.wattsHauts }
                 RowLayout {
                     id: wRow
                     anchors.centerIn: parent
@@ -542,12 +531,12 @@ PlasmoidItem {
                     Bolt {
                         Layout.preferredWidth: Math.round(compact.ring * 0.55)
                         Layout.preferredHeight: Math.round(compact.ring * 0.85)
-                        color: root.eclair
+                        color: root.wattsHauts ? "white" : root.eclair
                     }
                     Value {
                         px: compact.px; text: root.fmtW(root.watts)
                         Layout.preferredWidth: Math.ceil(Math.max(mW1.advanceWidth, mW2.advanceWidth))
-                        color: root.eclair
+                        color: root.wattsHauts ? "white" : root.eclair
                     }
                 }
             }
@@ -559,6 +548,7 @@ PlasmoidItem {
                 Layout.preferredWidth: tRow.implicitWidth
                 onClicked: root.ouvrir("temps")
                 Bulle { mainText: "Processeur : " + temps.fmt(temps.shown); subText: root.bulleTemps }
+                Pastille { de: tRow; visible: root.cpuChaud }
                 RowLayout {
                     id: tRow
                     anchors.centerIn: parent
@@ -567,14 +557,14 @@ PlasmoidItem {
                         Layout.preferredWidth: Math.round(compact.ring * 0.5)
                         Layout.preferredHeight: Math.round(compact.ring * 0.9)
                         value: temps.shown
-                        color: root.thermometre(temps.shown)
-                        trackColor: root.track
+                        color: root.cpuChaud ? "white" : root.thermometre(temps.shown)
+                        trackColor: root.cpuChaud ? Qt.alpha("white", 0.45) : root.track
                     }
                     Value {
                         px: compact.px
                         text: temps.fmt(temps.shown)
                         Layout.preferredWidth: Math.max(Math.ceil(mT.advanceWidth), implicitWidth)
-                        color: root.thermometre(temps.shown)
+                        color: root.cpuChaud ? "white" : root.thermometre(temps.shown)
                     }
                 }
             }
@@ -666,6 +656,18 @@ PlasmoidItem {
         }
     }
 
+    // l'alerte : l'icône et le chiffre, sans la réserve de largeur à droite du chiffre
+    component Pastille: Rectangle {
+        property Item de
+        readonly property Item chiffre: de.children[1]
+        x: de.x - 3
+        anchors.verticalCenter: parent.verticalCenter
+        width: chiffre.x + chiffre.implicitWidth + 6
+        height: Math.min(parent.height, 18)
+        radius: 5
+        color: root.fondAlerte
+    }
+
     component Bulle: PlasmaCore.ToolTipArea {
         anchors.fill: parent
         textFormat: Text.PlainText
@@ -687,7 +689,7 @@ PlasmoidItem {
         Layout.fillWidth: true
         Layout.preferredWidth: 1                 // colonnes de même largeur
         PlasmaComponents.Label { text: rd.sensor.label; Layout.fillWidth: true; elide: Text.ElideRight }
-        Num { text: temps.fmt(rd.v); color: root.textHeat(rd.v, rd.sensor.warn, rd.sensor.hot) }
+        Num { text: temps.fmt(rd.v); color: root.chaleur(rd.v, rd.sensor.warn, rd.sensor.hot) }
     }
 
     component Section: ColumnLayout {
@@ -754,7 +756,7 @@ PlasmoidItem {
                 Num {
                     text: root.fmtW(root.watts)
                     font.pixelSize: Kirigami.Units.gridUnit * 2
-                    color: root.chiffreWatts
+                    color: root.eclair
                 }
                 ColumnLayout {
                     spacing: 0
@@ -867,7 +869,7 @@ PlasmoidItem {
                 Num {
                     text: temps.fmt(temps.cpu)
                     font.pixelSize: Kirigami.Units.gridUnit * 2
-                    color: root.chaleur(temps.cpu)
+                    color: root.thermometre(temps.cpu)
                 }
                 ColumnLayout {
                     spacing: 0

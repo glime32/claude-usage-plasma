@@ -1,7 +1,8 @@
 #!/bin/sh
 # Inventaire des capteurs de température. Lancé UNE seule fois au démarrage du widget :
 # les numéros hwmonN / thermal_zoneN peuvent changer d'un démarrage à l'autre.
-# Sortie, une ligne par capteur :  groupe|libellé|fichier|tiède|chaud   (seuils en °C)
+# Sortie, une ligne par capteur :  groupe|libellé|fichier|tiède|chaud
+# Le seul endroit des seuils : vert jusqu'à « tiède », jaune jusqu'à « chaud », rouge au-dessus (°C).
 #   groupe : cpu (température principale), core (cœurs), board (carte mère), disk (lecture lente)
 #            ou other (Wi-Fi et tout capteur inconnu).
 export LC_ALL=C
@@ -35,7 +36,7 @@ for h in /sys/class/hwmon/hwmon*; do
         case "$name" in
         coretemp)
             case "$label" in
-            Package*) echo "cpu|Processeur|$t|70|90" ;;
+            Package*) echo "cpu|Processeur|$t|60|73" ;;
             Core\ *)  id=${label#Core }
                       cores="$cores$(core_kind "$id") $id $t
 " ;;
@@ -47,13 +48,14 @@ for h in /sys/class/hwmon/hwmon*; do
             esac ;;
         acpitz)    acpi_line="board|Sonde ACPI|$t|65|80" ;;   # affichée après les capteurs nommés
         iwlwifi*)  echo "other|Wi-Fi|$t|75|90" ;;
+        BAT*)      echo "other|Batterie|$t|38|45" ;;
         *)         echo "other|$name${label:+ $label}|$t|65|85" ;;
         esac
     done
 done
 
 # Cœurs triés : P1, P2… puis E1, E2…
-printf '%s' "$cores" | sort -k1,1r -k2,2n | awk 'NF { n[$1]++; print "core|" $1 n[$1] "|" $3 "|70|90" }'
+printf '%s' "$cores" | sort -k1,1r -k2,2n | awk 'NF { n[$1]++; print "core|" $1 n[$1] "|" $3 "|60|73" }'
 
 # Zones thermiques du firmware (capteurs de la carte mère), nommées par leur description ACPI.
 acpi_paths=$(grep -sH . /sys/bus/acpi/devices/*/path)
