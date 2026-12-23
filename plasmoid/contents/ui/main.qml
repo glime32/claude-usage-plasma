@@ -385,7 +385,7 @@ PlasmoidItem {
         if (!grille) return
         for (let i = 0; i < grille.children.length; i++) {
             const c = grille.children[i]
-            if (c.applet?.plasmoid?.pluginName === "org.kde.plasma.digitalclock") peindre(c)
+            if (c.applet?.plasmoid?.pluginName === "org.kde.plasma.digitalclock") { peindre(c); serrer(c) }
         }
     }
     function peindre(item) {
@@ -395,6 +395,21 @@ PlasmoidItem {
             peindre(c)
         }
     }
+    // KDE laisse 8 px de vide autour de l'heure, en plus des marges de la barre : 2 ôtés à gauche et 4 à droite, pour
+    // le même écart qu'entre les autres icônes. Rien ne bouge si une version de Plasma change ce nom.
+    property Item heureVue: null
+    readonly property Item heureTexte: heureVue ? heureVue.children[0] : null
+    function serrer(item) {
+        if (item.objectName === "digital-clock-compactrepresentation") { heureVue = item; ajusterHeure(); return }
+        for (let i = 0; i < item.children.length; i++) serrer(item.children[i])
+    }
+    function ajusterHeure() {
+        if (!heureTexte || heureTexte.width < 20) return
+        heureTexte.x = -2
+        heureVue.Layout.minimumWidth = heureTexte.width - 6
+        heureVue.Layout.maximumWidth = heureTexte.width - 6
+    }
+    Connections { target: root.heureTexte; function onWidthChanged() { root.ajusterHeure() } }
     Connections { target: root.grille; function onChildrenChanged() { horlogeTimer.restart() } }
     Timer { id: horlogeTimer; interval: 2000; onTriggered: root.peindreHorloge() }
 
