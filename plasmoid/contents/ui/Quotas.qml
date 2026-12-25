@@ -9,6 +9,12 @@ ColumnLayout {
     property var comptes: []
     property color texte
     property color discret
+    // e : l'estimation de claude-usage, { k: état, t: instant }. Rien d'écrit si la semaine tient jusqu'à sa
+    // remise à zéro. L'heure seulement à moins de 48 h : avant, elle bouge de plusieurs heures.
+    function pleine(e) {
+        const reste = e && e.k === "atteinte" ? e.t - Date.now() / 1000 : 0
+        return reste <= 0 ? "" : "Pleine " + new Date((e.t + 1800) * 1000).toLocaleString(Qt.locale(), reste < 48 * 3600 ? "ddd h 'h'" : "dddd")
+    }
     spacing: Kirigami.Units.largeSpacing
 
     Repeater {
@@ -43,6 +49,7 @@ ColumnLayout {
                             required property var modelData
                             required property int index
                             spacing: 0
+                            Layout.alignment: Qt.AlignTop
                             Layout.fillWidth: index > 0
                             Layout.preferredWidth: index ? 1 : Kirigami.Units.gridUnit * 9.75
                             RowLayout {
@@ -61,6 +68,14 @@ ColumnLayout {
                                 text: quota.modelData.r ? (quota.modelData.vide ? "Retour : " : "Remise à zéro : ") + quota.modelData.r : ""
                                 color: quotas.discret
                                 font: Kirigami.Theme.smallFont
+                            }
+                            PlasmaComponents.Label {
+                                visible: text !== ""
+                                text: quotas.pleine(quota.modelData.e)
+                                color: quotas.texte
+                                font: Kirigami.Theme.smallFont
+                                wrapMode: Text.WordWrap
+                                Layout.fillWidth: true
                             }
                         }
                     }

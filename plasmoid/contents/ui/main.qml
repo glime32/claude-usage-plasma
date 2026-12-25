@@ -72,6 +72,7 @@ PlasmoidItem {
 
     property int session: -1
     property int week: -1
+    property var est: null           // quand la semaine sera pleine, au rythme actuel
     property real sessionReset: 0
     property real weekReset: 0
     property real updated: 0
@@ -124,6 +125,7 @@ PlasmoidItem {
             session = d.s; week = d.w
             sessionReset = d.sr; weekReset = d.wr
             updated = d.t
+            est = d.est || null
         }
         stale = !d.ok
         error = d.e || ""
@@ -1017,7 +1019,7 @@ PlasmoidItem {
                 Layout.fillWidth: true
                 Layout.topMargin: Kirigami.Units.smallSpacing
                 comptes: [{ nom: "Claude", quotas: [
-                              { t: "semaine", v: root.pct(root.week), r: root.weekReset ? root.jour(root.weekReset) : "" },
+                              { t: "semaine", v: root.pct(root.week), r: root.weekReset ? root.jour(root.weekReset) : "", e: root.est ? root.est.w : null },
                               { t: "5 h", v: root.pct(root.session), r: root.sessionReset ? root.hour(root.sessionReset) : "" }] },
                           { nom: "ChatGPT", quotas: [
                               { t: "semaine", v: root.pct(gpt.week), r: gpt.weekReset ? root.jour(gpt.weekReset) : "" },
