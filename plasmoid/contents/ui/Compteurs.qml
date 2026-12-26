@@ -19,6 +19,7 @@ RowLayout {
     property string bulleSession
     property string bulleSemaine
     property bool perime: false
+    property string mot               // sans chiffre connu : ce mot à la place de l'anneau
     property int ring
     property int px
     property real ecart
@@ -64,6 +65,7 @@ RowLayout {
             spacing: Kirigami.Units.smallSpacing
             opacity: compteurs.perime ? 0.55 : 1
             Ring {
+                visible: !compteurs.mot
                 Layout.preferredWidth: Math.round(compteurs.ring * (c.cent ? 0.8 : 1))
                 Layout.preferredHeight: Layout.preferredWidth
                 value: c.valeur
@@ -75,9 +77,9 @@ RowLayout {
                 epais: c.etiquette === "7j"
             }
             PlasmaComponents.Label {
-                visible: !compteurs.bas
-                text: compteurs.widget.pct(c.valeur)
-                color: c.valeur < 0 ? compteurs.widget.dim : compteurs.widget.texte
+                visible: !compteurs.bas || compteurs.mot !== ""
+                text: compteurs.mot || compteurs.widget.pct(c.valeur)
+                color: compteurs.mot ? compteurs.widget.dessin : c.valeur < 0 ? compteurs.widget.dim : compteurs.widget.texte
                 font.pixelSize: compteurs.px
                 font.weight: Font.DemiBold
                 font.features: ({ "tnum": 1 })

@@ -40,6 +40,7 @@ ColumnLayout {
                     font.weight: Font.Bold
                 }
                 RowLayout {
+                    visible: compte.modelData.quotas.length > 0
                     spacing: Kirigami.Units.largeSpacing
                     Layout.fillWidth: true
                     Repeater {
@@ -65,6 +66,7 @@ ColumnLayout {
                                 PlasmaComponents.Label { text: quota.modelData.t; color: quotas.texte; Layout.alignment: Qt.AlignBaseline }
                             }
                             PlasmaComponents.Label {
+                                visible: text !== ""
                                 text: quota.modelData.r ? (quota.modelData.vide ? "Retour : " : "Remise à zéro : ") + quota.modelData.r : ""
                                 color: quotas.discret
                                 font: Kirigami.Theme.smallFont
@@ -79,6 +81,14 @@ ColumnLayout {
                             }
                         }
                     }
+                }
+                PlasmaComponents.Label {
+                    visible: text !== ""
+                    text: compte.modelData.note || ""
+                    color: quotas.discret
+                    font: Kirigami.Theme.smallFont
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
                 }
             }
         }

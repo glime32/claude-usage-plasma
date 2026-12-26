@@ -452,16 +452,20 @@ Contenu {
         return [reset, gpt.updated ? "Relevé " + age(gpt.updated, bulleVue) : "", gpt.ok ? "" : "Pas de réponse de Codex", bulleClic]
             .filter(Boolean).join("\n")
     }
-    function motAnti(g) { return g.nom + " : " + (g.vide ? "vide, de retour " + day(g.retour) : "pas vide") }
+    function motAnti(g) {
+        return g.nom + " : " + (g.vide ? "vide (refus du " + jour(g.refus) + "), de retour " + jour(g.retour)
+                                       : "pas vide, dernière réponse " + jour(g.bon))
+    }
+    readonly property string sansPourcent: "Pourcentage : Google ne le montre que dans Antigravity, page Settings"
     readonly property string bulleAnti: anti.groupes.map(motAnti)
-        .concat(anti.ok ? "Lu dans tes conversations, sans pourcentage" : "Rien de connu", bulleClic).join("\n")
+        .concat(anti.raison ? "Pas lisible : " + anti.raison : sansPourcent, bulleClic).join("\n")
     readonly property string bulleCapot: capotEcran
         ? "Capot fermé : le PC reste allumé, écran éteint.\nClic : remettre la mise en veille"
         : "Capot fermé : le PC se met en veille.\nClic : garder le PC allumé, écran éteint seulement"
     readonly property string bulleFleche: collapsed
         ? [voitClaude && "Claude : " + pct(session) + " sur 5 h, " + pct(week) + " de la semaine",
            voitGpt && "ChatGPT : " + pct(gpt.session) + " sur 5 h, " + pct(gpt.week) + " de la semaine",
-           voitAnti && anti.gemini && "Antigravity : " + motAnti(anti.gemini),
+           voitAnti && anti.principal && "Antigravity : " + motAnti(anti.principal),
            voitClaude && majTexte].filter(Boolean).join("\n")
           + "\nClic : afficher (et actualiser) l'usage, les watts, la température et le capot"
         : "Clic : cacher l'usage, les watts, la température et le capot"
@@ -622,7 +626,8 @@ Contenu {
                     logo: "../icons/antigravity.svg"; avecLogo: true
                     serre: true; unSeul: true
                     ring: compact.ring; px: compact.px; ecart: row.spacing
-                    week: anti.gemini && anti.gemini.vide ? 100 : -1
+                    week: anti.principal && anti.principal.vide ? 100 : -1
+                    mot: !anti.principal ? "?" : anti.principal.vide ? "" : "OK"
                     bulleSemaine: root.bulleAnti
                     perime: !anti.ok
                 }
@@ -1024,8 +1029,11 @@ Contenu {
                           { nom: "ChatGPT", quotas: [
                               { t: "semaine", v: root.pct(gpt.week), r: gpt.weekReset ? root.jour(gpt.weekReset) : "" },
                               { t: "5 h", v: root.pct(gpt.session), r: gpt.sessionReset ? root.hour(gpt.sessionReset) : "" }] },
-                          { nom: "Antigravity", quotas: anti.groupes.map((g, i) => (
-                              { t: i ? "autres" : "Gemini", v: g.vide ? "Vide" : "OK", vide: g.vide, r: g.vide ? root.jour(g.retour) : "" })) }]
+                          { nom: "Antigravity",
+                            quotas: anti.principal ? [{ t: anti.principal.nom, v: anti.principal.vide ? "Vide" : "OK", vide: anti.principal.vide,
+                                                        r: anti.principal.vide ? root.jour(anti.principal.retour) : "" }] : [],
+                            note: anti.groupes.slice(1).filter(g => g.vide).map(root.motAnti)
+                                .concat(anti.raison ? "Pas lisible : " + anti.raison : root.sansPourcent).join("\n") }]
             }
             Kirigami.Heading { level: 4; text: "Claude : où part ta semaine"; font.weight: Font.Bold; Layout.topMargin: Kirigami.Units.gridUnit * 0.8 }
             PlasmaComponents.Label {

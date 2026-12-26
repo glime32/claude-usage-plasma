@@ -7,7 +7,8 @@ Item {
     property var groupes: []
     property bool ok: false
     property bool actif: false
-    readonly property var gemini: groupes.length ? groupes[0] : null
+    property string raison
+    readonly property var principal: groupes.length ? groupes[0] : null
     readonly property string cmd: 'bash "$HOME/.local/share/plasma/plasmoids/org.glime.claudeusage/tools/usage-antigravity.sh"'
 
     function charger() { src.connectSource(cmd) }
@@ -19,8 +20,9 @@ Item {
             disconnectSource(source)
             let d = {}
             try { d = JSON.parse(data["stdout"]) } catch (e) {}
+            anti.raison = d.ok ? "" : d.ok === false ? "aucune réponse d'Antigravity depuis 8 jours" : "le relevé a échoué"
             anti.ok = !!d.ok
-            if (d.groupes) anti.groupes = d.groupes
+            if (d.ok !== undefined) anti.groupes = d.groupes || []
         }
     }
 

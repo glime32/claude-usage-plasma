@@ -1,7 +1,9 @@
 #!/bin/bash
-# Quota d'Antigravity en JSON : {ok, t, groupes:[{nom, vide, retour}]}, un groupe par famille de modèles.
+# Quota d'Antigravity en JSON : {ok, t, groupes:[{nom, vide, retour, bon, refus}]}, un groupe par famille de modèles.
 # Google n'écrit aucun pourcentage sur le disque : on lit seulement, dans les conversations de ce PC, le
 # refus « quota reached … Resets in 105h55m35s ». Une réponse plus récente du même groupe l'annule.
+# Le pourcentage existe dans « agy usage --json », mais Google refuse qu'une appli l'appelle toute seule avec un
+# forfait personnel (discuss.ai.google.dev/t/203369, 23/11/2026) : ne pas le brancher ici.
 # Aucun jeton lu, aucun réseau. Rien n'est relu tant qu'aucune conversation ne bouge.
 export LC_ALL=C
 d=${ANTIGRAVITY_DONNEES:-$HOME/.gemini/antigravity}
@@ -35,5 +37,5 @@ fi
 compgen -G "$dossier/antigravity-*.json" >/dev/null || { echo '{"ok":false}'; exit; }
 jq -sc '[.[].groupes[]] as $g | [("Gemini","Claude et GPT") as $n | $g | map(select(.nom==$n and ((.bon // 0) > 0 or .refus)))
     | select(length > 0) | (map(.bon)|max) as $bon | (max_by(.refus // 0)) as $r
-    | (($r.retour // 0) > now and $r.refus > $bon) as $v | {nom:$n, vide:$v, retour:(if $v then $r.retour else 0 end)}]
+    | (($r.retour // 0) > now and $r.refus > $bon) as $v | {nom:$n, vide:$v, retour:(if $v then $r.retour else 0 end), bon:$bon, refus:($r.refus // 0)}]
     | {ok:(length > 0), t:(now|floor), groupes:.}' "$dossier"/antigravity-*.json 2>/dev/null || echo '{"ok":false}'
