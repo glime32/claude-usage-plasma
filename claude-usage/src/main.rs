@@ -17,6 +17,8 @@
 //                           -> points of the week spent by each project (window title), by day
 //   claude-usage --tours TITRE [--jours N]
 //                           -> each message sent to the windows with that title and its cost
+//   claude-usage --estimation
+//                           -> when the 5 h and the week will be full at the current pace
 //   claude-usage --test     -> test notification on the PC and the phone
 //   claude-usage --agenda [client_secret.json]
 //                           -> connect Google Calendar once (browser), then sync now
@@ -25,6 +27,7 @@
 // the 5 h reset only once the 5 h limit hit 100 %. Our events carry a private
 // "claude-usage" property; anything without it is never changed or deleted.
 
+mod estimation;
 mod projets;
 
 use serde_json::{json, Map, Value};
@@ -834,13 +837,21 @@ fn window(st: &Map<String, Value>, k: &str) -> (f64, Option<i64>) {
 // The Claude Code windows get the same two numbers with each of their answers, and their
 // status line drops them in a file: no API call needed while one of them works.
 // Inside one period usage only grows, so a lower number from an idle window is ignored.
+// After an early reset ("chute", see `poll`) it is the old, higher one that is ignored.
 fn absorb(st: &mut Map<String, Value>, feed: &Map<String, Value>, t: f64) -> bool {
     let ft = num(feed, "t");
     let newer = ft > num(st, "t");
     if ft < num(st, "t") || ft > t + 60.0 {
         return false;
     }
-    let mut changed = false;
+    let (mut changed, mut old) = (false, false);
+    let secs = t - num(st, "t");
+    // the 5 h moved on: this reading is later than ours, even if its week is lower
+    let latest = match (feed.get("five_hour").map(|f| (f["u"].as_f64(), f["r"].as_i64())), window(st, "five_hour")) {
+        (Some((Some(_), Some(fr))), (_, None)) => fr as f64 > t,
+        (Some((Some(fu), Some(fr))), (su, Some(sr))) => fr > sr + 120 || ((fr - sr).abs() <= 120 && fu > su),
+        _ => false,
+    };
     for (k, _, _) in WINDOWS {
         let Some(f) = feed.get(k) else { continue };
         let (Some(fu), Some(fr)) = (f["u"].as_f64(), f["r"].as_i64()) else { continue };
@@ -848,7 +859,16 @@ fn absorb(st: &mut Map<String, Value>, feed: &Map<String, Value>, t: f64) -> boo
             continue;
         }
         let (su, sr) = window(st, k);
+        let chute = st.get("chute").and_then(|c| c[k].as_i64());
+        if chute.is_some_and(|c| (fr - c).abs() <= 120) && estimation::perime(su, fu, secs) {
+            old = true;
+            continue;
+        }
         let new = match sr {
+            Some(sr) if k == "seven_day" && latest && (fr - sr).abs() <= 120 && fu < su - 3.0 => {
+                obj(st, "chute").insert(k.into(), json!(sr));
+                Some((fu, sr))
+            }
             Some(sr) if (fr - sr).abs() <= 120 => (fu > su).then_some((fu, sr)),
             Some(sr) if fr < sr => None,
             _ => Some((fu, fr)),
@@ -861,7 +881,8 @@ fn absorb(st: &mut Map<String, Value>, feed: &Map<String, Value>, t: f64) -> boo
     if changed {
         st.remove("calm");
     }
-    if changed || newer {
+    // an old number says nothing about now: the API is asked at the usual pace
+    if !old && (changed || newer) {
         st.insert("t".into(), json!(ft as i64));
         st.insert("src".into(), json!("fenetres"));
     }
@@ -968,6 +989,13 @@ fn poll(p: &Paths, st: &mut Map<String, Value>) {
                 let mut r = w["resets_at"].as_str().and_then(ts);
                 if r.is_some_and(|r| r as f64 <= t) {
                     (u, r) = (0.0, None);
+                }
+                // lower with the same reset time: reset early
+                let (vu, vr) = window(st, k);
+                if let (Some(r), Some(vr)) = (r, vr) {
+                    if (r - vr).abs() <= 120 && u < vu - 3.0 {
+                        obj(st, "chute").insert(k.into(), json!(r));
+                    }
                 }
                 obj(st, "last").insert(k.into(), json!({"u": u, "r": r}));
             }
@@ -1258,6 +1286,9 @@ fn main() {
         // read through « | head »: stop quietly when the reader goes away
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     }
+    if let Some(i) = args.iter().position(|a| a == "--rejeu") {
+        return estimation::rejeu(Path::new(args.get(i + 1).map(String::as_str).unwrap_or("")));
+    }
     if has("--projets") {
         return projets::projets(&p, &snapshot(&p, now()).0, &args);
     }
@@ -1316,11 +1347,17 @@ fn main() {
     }
     historique(&p, &st);
     let mut out = line(&st, now());
-    if has("--status") {
+    let t = now() as i64;
+    let n = |k: &str| out[k].as_i64().unwrap_or(0);
+    let est = estimation::estimer(&estimation::lire(&p.sdir.join("historique.tsv")), t, (n("s") as f64, n("sr")), (n("w") as f64, n("wr")));
+    if has("--estimation") {
+        println!("{}", estimation::texte(est, t));
+    } else if has("--status") {
         status(&p, &st, &out);
     } else {
         // the widget watches this file to see a new number without launching us
         out["f"] = json!(p.feed.to_string_lossy());
+        out["est"] = estimation::json(est, t);
         println!("{out}");
     }
 }
@@ -1371,6 +1408,13 @@ mod tests {
         let mut st = state(base.clone());
         assert!(super::absorb(&mut st, &state(json!({"t": 999_900, "five_hour": {"u": 1.0, "r": 1_028_000}})), t));
         assert_eq!(st["last"]["five_hour"], json!({"u": 1.0, "r": 1_028_000}));
+        // the week was reset early: the old 99 % of an idle window is ignored, a normal step is taken
+        let reset = json!({"t": 999_900, "chute": {"seven_day": 1_500_000}, "last": {"five_hour": {"u": 40.0, "r": 1_010_000}, "seven_day": {"u": 14.0, "r": 1_500_000}}});
+        let mut st = state(reset.clone());
+        assert!(!super::absorb(&mut st, &state(json!({"t": 999_950, "seven_day": {"u": 99.0, "r": 1_500_000}})), t));
+        assert_eq!((st["last"].clone(), st["t"].clone()), (reset["last"].clone(), json!(999_900)));
+        assert!(super::absorb(&mut st, &state(json!({"t": 999_950, "seven_day": {"u": 15.0, "r": 1_500_000}})), t));
+        assert_eq!(st["last"]["seven_day"]["u"], json!(15.0));
         // older than what the API gave, an earlier period, or a reset already passed: ignored
         let mut st = state(base.clone());
         assert!(!super::absorb(&mut st, &state(json!({"t": 998_000, "five_hour": {"u": 90.0, "r": 1_010_000}})), t));

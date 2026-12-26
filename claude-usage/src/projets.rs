@@ -8,7 +8,7 @@
 // conversations cost at API prices since the reset. The week's ratio comes from
 // historique.tsv once a whole week is in it, else from the current week.
 
-use super::{load, local, save, ts, Paths};
+use super::{estimation, load, local, save, ts, Paths};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
@@ -17,6 +17,42 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 const SEMAINE: i64 = 7 * 86400;
+
+// What comes from ~/perso is never read, listed nor quoted. Decided on folder names,
+// before anything is opened. ~/perso, and where it really is if it is a link:
+fn racines_perso() -> Vec<PathBuf> {
+    let p = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("perso");
+    let vrai = fs::canonicalize(&p).ok().filter(|v| *v != p);
+    std::iter::once(p).chain(vrai).collect()
+}
+
+fn dossier_perso(p: &Path) -> bool {
+    racines_perso().iter().any(|r| p.starts_with(r)) || p.components().any(|c| c.as_os_str().eq_ignore_ascii_case("perso"))
+}
+
+// Claude Code names the folder of a project after its path, every sign turned into « - »
+fn projet_perso(nom: &str) -> bool {
+    let code = |p: &PathBuf| p.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>();
+    nom.to_lowercase().contains("perso") || racines_perso().iter().map(code).any(|c| nom == c || nom.starts_with(&format!("{c}-")))
+}
+
+// a conversation started elsewhere, then moved to ~/perso
+fn ligne_perso(l: &str, racines: &[String]) -> bool {
+    racines.iter().any(|r| l.match_indices(r.as_str()).any(|(i, _)| matches!(l.as_bytes().get(i + r.len()), Some(b'"' | b'/'))))
+}
+
+// the working folder of a window: its Konsole, then the launcher, then Claude
+fn fenetre_perso(pid: &str) -> bool {
+    let mut rang = vec![pid.trim().to_string()];
+    for _ in 0..4 {
+        if rang.iter().any(|p| fs::read_link(format!("/proc/{p}/cwd")).is_ok_and(|d| dossier_perso(&d))) {
+            return true;
+        }
+        let fils = rang.iter().flat_map(|p| fs::read_dir(format!("/proc/{p}/task")).into_iter().flatten().flatten());
+        rang = fils.flat_map(|t| fs::read_to_string(t.path().join("children")).unwrap_or_default().split_whitespace().map(String::from).collect::<Vec<_>>()).collect();
+    }
+    false
+}
 
 // lu = read from cache, ecrit = sent fresh or written to cache, sortie = output, cout = $ at API prices
 #[derive(Default, Clone, Copy)]
@@ -50,7 +86,7 @@ fn prix(model: &str) -> (f64, f64, f64) {
     match model {
         m if m.starts_with("claude-fable-5-2") || m.starts_with("claude-mythos-5-2") => (8.0, 40.0, 0.2),
         m if m.contains("fable") || m.contains("mythos") => (10.0, 50.0, 1.0),
-        m if m.starts_with("claude-opus-5-5") => (4.0, 20.0, 0.2),
+        m if m.starts_with("claude-opus-5-5") || m.starts_with("claude-opus-5-6") => (4.0, 20.0, 0.2),
         m if m.contains("opus") => (5.0, 25.0, 0.5),
         m if m.starts_with("claude-sonnet-5") => (2.0, 10.0, 0.1),
         m if m.contains("sonnet") => (3.0, 15.0, 0.3),
@@ -140,6 +176,7 @@ fn lire(f: &Path, e: &mut Map<String, Value>) {
     let mut attente: Option<(String, Tok)> = None;
     let mut pos = off;
     let mut buf = Vec::new();
+    let racines: Vec<String> = racines_perso().iter().map(|r| format!("\"cwd\":\"{}", r.display())).collect();
     loop {
         buf.clear();
         let Ok(n) = r.read_until(b'\n', &mut buf) else { break };
@@ -148,6 +185,11 @@ fn lire(f: &Path, e: &mut Map<String, Value>) {
         }
         pos += n as u64;
         let Ok(line) = std::str::from_utf8(&buf) else { continue };
+        if ligne_perso(line, &racines) {
+            e.clear();
+            e.insert("prive".into(), json!(true));
+            return;
+        }
         let head = tete(line);
         if line.contains("\"type\":\"assistant\"") {
             let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
@@ -196,7 +238,7 @@ fn fichiers(racine: &Path, depuis: i64) -> Vec<(PathBuf, u64)> {
             let p = x.path();
             let Ok(m) = x.metadata() else { continue };
             if m.is_dir() {
-                if prof < 3 {
+                if prof < 3 && !(prof == 0 && projet_perso(&x.file_name().to_string_lossy())) {
                     pile.push((p, prof + 1));
                 }
             } else if p.extension().is_some_and(|e| e == "jsonl") {
@@ -260,6 +302,9 @@ fn couleurs_ouvertes(rgb: &mut Map<String, Value>) {
             continue;
         }
         let c = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        if fenetre_perso(&fs::read_to_string(p.with_extension("")).unwrap_or_default()) {
+            continue;
+        }
         let (Some(v), Ok(t)) = (table.get(&c), fs::read_to_string(&p)) else { continue };
         let t = projet(t.trim());
         if !t.is_empty() {
@@ -272,8 +317,10 @@ fn collecter(depuis: i64) -> Donnees {
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let cp = cache_path();
     let mut cache = load(&cp);
+    // cached dollars are computed on read: a new price table rereads everything (3: same prices, forgets ~/perso)
+    let meme_prix = cache.insert("prix".into(), json!(3)) == Some(json!(3));
     let mut files = match cache.remove("f") {
-        Some(Value::Object(m)) => m,
+        Some(Value::Object(m)) if meme_prix => m,
         _ => Map::new(),
     };
     let liste = fichiers(&home.join(".claude/projects"), depuis);
@@ -281,6 +328,9 @@ fn collecter(depuis: i64) -> Donnees {
         let k = p.to_string_lossy().to_string();
         let e = files.entry(k).or_insert_with(|| json!({}));
         let Value::Object(e) = e else { continue };
+        if e.contains_key("prive") {
+            continue;
+        }
         let vu = e.get("taille").and_then(Value::as_u64).unwrap_or(0);
         if *taille < vu {
             e.clear();
@@ -333,6 +383,9 @@ fn collecter(depuis: i64) -> Donnees {
         Some(Value::Object(m)) => m,
         _ => Map::new(),
     };
+    // a title without a conversation read here has no color to keep
+    let connus: std::collections::HashSet<String> = titres.values().map(|t| projet(t)).collect();
+    rgb.retain(|t, _| connus.contains(t));
     couleurs_ouvertes(&mut rgb);
     cache.insert("f".into(), Value::Object(files));
     cache.insert("rgb".into(), Value::Object(rgb.clone()));
@@ -344,26 +397,35 @@ fn h_of(t: i64) -> String {
     heure(t)
 }
 
-// weeks: (reset time, % used at the end or now). From historique.tsv plus the current numbers.
-fn semaines(p: &Paths, u_now: f64, r_now: i64) -> Vec<(i64, f64)> {
-    let mut fin: BTreeMap<i64, f64> = BTreeMap::new();
-    let txt = fs::read_to_string(p.sdir.join("historique.tsv")).unwrap_or_default();
-    for l in txt.lines() {
-        let c: Vec<&str> = l.split('\t').collect();
-        if c.len() < 5 {
-            continue;
+struct Sem {
+    debut: i64,
+    fin: i64,
+    u: f64,
+}
+
+// Weeks to the hour, from historique.tsv plus the current numbers. A week that was reset early
+// makes two: up to the early reset, and from there.
+fn semaines(p: &Paths, u_now: f64, r_now: i64) -> Vec<Sem> {
+    let h = |t: i64| (t + 1800) / 3600 * 3600;
+    let ps = estimation::semaines(&p.sdir.join("historique.tsv"));
+    let mut out: Vec<Sem> = Vec::new();
+    for q in &ps {
+        if let Some(d) = out.last_mut() {
+            d.fin = d.fin.min(h(q.debut));
         }
-        let (Ok(u), Ok(r)) = (c[3].parse::<f64>(), c[4].parse::<i64>()) else { continue };
-        let r = (r + 1800) / 3600 * 3600;
-        let e = fin.entry(r).or_insert(0.0);
-        *e = e.max(u);
+        out.push(Sem { debut: h(q.debut), fin: h(q.r), u: q.haut() });
     }
-    if r_now > 0 {
-        let r = (r_now + 1800) / 3600 * 3600;
-        let e = fin.entry(r).or_insert(0.0);
-        *e = e.max(u_now);
+    let now = super::now() as i64;
+    match (out.last_mut(), ps.last()) {
+        (Some(d), Some(q)) if d.fin == h(r_now) => {
+            if !estimation::perime(d.u, u_now, (now - q.fin) as f64) {
+                d.u = d.u.max(u_now);
+            }
+        }
+        _ if r_now > 0 => out.push(Sem { debut: h(r_now) - SEMAINE, fin: h(r_now), u: u_now }),
+        _ => {}
     }
-    fin.into_iter().collect()
+    out
 }
 
 pub fn projets(p: &Paths, st: &Map<String, Value>, args: &[String]) {
@@ -373,7 +435,8 @@ pub fn projets(p: &Paths, st: &Map<String, Value>, args: &[String]) {
     let now = super::now() as i64;
     let w = st.get("last").and_then(|l| l.get("seven_day")).cloned().unwrap_or(Value::Null);
     let (u7, r7) = (w["u"].as_f64().unwrap_or(0.0), w["r"].as_i64().unwrap_or(0));
-    let debut_semaine = if r7 > 0 { r7 - SEMAINE } else { now - SEMAINE };
+    let sem = semaines(p, u7, r7);
+    let debut_semaine = if r7 > 0 { sem.last().map_or(r7 - SEMAINE, |s| s.debut) } else { now - SEMAINE };
     let tm = local(now);
     let minuit = now - (tm.tm_hour as i64 * 3600 + tm.tm_min as i64 * 60 + tm.tm_sec as i64);
     let depuis_jours = minuit - (jours - 1) * 86400;
@@ -381,21 +444,20 @@ pub fn projets(p: &Paths, st: &Map<String, Value>, args: &[String]) {
     let d = collecter(depuis);
 
     // $ per point, week by week; a week without its own measure takes the current one
-    let sem = semaines(p, u7, r7);
     let cout_entre = |a: i64, b: i64| -> f64 {
         let (ha, hb) = (h_of(a), h_of(b));
         d.par.values().flat_map(|h| h.range(ha.clone()..hb.clone())).map(|(_, t)| t.cout).sum()
     };
-    let mut taux: Vec<(i64, f64, bool)> = Vec::new(); // (reset, $ per point, measured)
-    for (r, u) in &sem {
-        let c = cout_entre(r - SEMAINE, *r);
-        if *u >= 1.0 && c > 0.0 {
-            taux.push((*r, c / u, true));
+    let mut taux: Vec<(String, String, f64)> = Vec::new(); // (from, to, $ per point)
+    for s in &sem {
+        let c = cout_entre(s.debut, s.fin);
+        if s.u >= 1.0 && c > 0.0 {
+            taux.push((h_of(s.debut), h_of(s.fin), c / s.u));
         }
     }
-    let courant = taux.iter().rev().find(|x| x.2).map(|x| x.1);
+    let mesure = taux.last().map(|x| x.2);
     let par_point = |hk: &str| -> Option<f64> {
-        taux.iter().find(|(r, _, _)| hk < h_of(*r).as_str() && hk >= h_of(r - SEMAINE).as_str()).map(|x| x.1).or(courant)
+        taux.iter().find(|(a, b, _)| hk >= a.as_str() && hk < b.as_str()).map(|x| x.2).or(mesure)
     };
 
     let h_sem = h_of(debut_semaine);
@@ -431,7 +493,6 @@ pub fn projets(p: &Paths, st: &Map<String, Value>, args: &[String]) {
         }
     }
     lignes.sort_by(|a, b| b.points.total_cmp(&a.points).then(b.jours.values().sum::<f64>().total_cmp(&a.jours.values().sum::<f64>())));
-    let mesure = taux.iter().rev().find(|x| x.2).map(|x| x.1);
 
     if en_json {
         let out = json!({
@@ -541,7 +602,7 @@ pub fn tours(p: &Paths, st: &Map<String, Value>, titre: &str, jours: i64) {
     }
     tours.retain(|x| x.0 >= now - jours * 86400);
     tours.sort_by_key(|x| x.0);
-    let par_point = sem_ratio(&sem, now);
+    let par_point = sem_ratio(&sem);
     println!("{:<12} {:>7} {:>6} {:>8} {:>8} {:>4}  {}", "quand", "points", "$", "lus", "écrits", "appels", "message");
     for (t, d, k, _) in &tours {
         let tm = local(*t);
@@ -553,10 +614,10 @@ pub fn tours(p: &Paths, st: &Map<String, Value>, titre: &str, jours: i64) {
     }
 }
 
-fn sem_ratio(sem: &[(i64, f64)], _now: i64) -> Option<f64> {
-    let (r, u) = sem.last()?;
-    let c: f64 = collecter_cout(r - SEMAINE);
-    (*u >= 1.0 && c > 0.0).then(|| c / u)
+fn sem_ratio(sem: &[Sem]) -> Option<f64> {
+    let s = sem.last()?;
+    let c: f64 = collecter_cout(s.debut);
+    (s.u >= 1.0 && c > 0.0).then(|| c / s.u)
 }
 
 fn collecter_cout(depuis: i64) -> f64 {

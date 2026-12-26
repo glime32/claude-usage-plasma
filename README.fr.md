@@ -19,6 +19,7 @@
 - **Flèche** : replie le tout. Replié, le widget ne lit plus aucun capteur.
 - **Une pastille par fenêtre Claude Code ouverte**, si tu utilises aussi [claude-launcher-kde](https://github.com/glime32/claude-launcher-kde) : pleine = à toi de jouer, anneau = Claude travaille, « ! » = Claude attend ton accord. Au survol, le titre de la conversation ; un clic met la fenêtre au premier plan. Les pastilles restent visibles même replié.
 - **Où part la semaine** : `claude-usage --projets` additionne le coût au prix de l'API de chaque projet d'après les transcriptions de `~/.claude/projects` (lues au fur et à mesure, cache dans `~/.cache/claude-usage/projets.json`) ; `--tours` liste les tours les plus chers ; `--journal` montre l'historique de l'usage.
+- **Quand ce sera plein** : `claude-usage --estimation` dit quand la session de 5 h et la semaine seront pleines à ce rythme. Le widget l'écrit sous la semaine. Les conversations d'un dossier nommé `perso` ne sont jamais lues.
 - Aides facultatives, utilisées si elles sont installées : `watts-detail` (watts par appli, panneau ouvert seulement) et `capot-ecran`.
 
 <p align="center"><img src="docs/card.png" width="360" alt="un cadre par compte, puis où part la semaine (chiffres inventés)"></p>

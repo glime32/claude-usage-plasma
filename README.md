@@ -19,6 +19,7 @@
 - **Arrow**: folds everything away. Folded, the widget reads no sensor at all.
 - **One dot per open Claude Code window**, if you also use [claude-launcher-kde](https://github.com/glime32/claude-launcher-kde): filled = your turn, ring = Claude is working, "!" = Claude waits for your approval. Hover for the conversation title; click to bring the window to front. Dots stay visible when folded.
 - **Where the week goes**: `claude-usage --projets` adds up the API-price cost of each project from the transcripts in `~/.claude/projects` (read incrementally, cached in `~/.cache/claude-usage/projets.json`); `--tours` lists the costliest turns; `--journal` shows the usage history.
+- **When it will be full**: `claude-usage --estimation` tells when the 5 h session and the week will be full at the current pace. The widget shows it under the week. Conversations from a folder named `perso` are never read.
 - Optional helpers, used when they are installed: `watts-detail` (power per app, panel open only) and `capot-ecran`.
 
 <p align="center"><img src="docs/card.png" width="360" alt="one frame per account, then where the week went (made-up numbers)"></p>
