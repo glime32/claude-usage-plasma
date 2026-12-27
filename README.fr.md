@@ -46,6 +46,8 @@ La synchro de l'agenda ne tourne que juste après un appel d'usage réussi, et n
 
 ## Installation
 
+**Télécharger :** [dernière version](https://github.com/glime32/claude-usage-plasma/releases/latest), déjà compilé pour Linux x86-64.
+
 Il faut KDE Plasma 6, Rust pour compiler l'assistant (`sudo pacman -S rust`), `curl`, et [Claude Code](https://claude.com/claude-code) connecté au moins une fois (le widget réutilise sa connexion).
 
 ```bash

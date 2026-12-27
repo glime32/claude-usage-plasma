@@ -46,6 +46,8 @@ The calendar sync only runs right after a successful usage call, and only calls 
 
 ## Install
 
+**Download:** [latest release](https://github.com/glime32/claude-usage-plasma/releases/latest), built for Linux x86-64.
+
 Needs KDE Plasma 6, Rust to build the helper (`sudo pacman -S rust`), `curl`, and [Claude Code](https://claude.com/claude-code) logged in once (the widget reuses its login).
 
 ```bash
