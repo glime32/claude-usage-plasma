@@ -11,7 +11,7 @@
         "Id": "org.glime.claudeusage",
         "License": "MIT",
         "Name": "Usage Claude",
-        "Version": "2.1"
+        "Version": "2.1.1"
     },
     "KPackageStructure": "Plasma/Applet",
     "X-Plasma-API-Minimum-Version": "6.0"
