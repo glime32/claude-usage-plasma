@@ -190,8 +190,8 @@ Contenu {
         if (watts < 0 || Math.abs(ema - watts) >= (ema < 10 ? 0.2 : 1)) watts = ema
     }
 
-    // Faux : prendre la batterie à la place. Par périodes psys n'avance presque plus (0,1 W pendant une
-    // vidéo, moins que la puce seule) : une valeur impossible (sous 2 W, sous la puce, au-dessus de 100 W)
+    // Faux : prendre la batterie à la place. Par périodes psys n'avance presque plus (0,1 W pendant un anime
+    // le 22/12, moins que la puce seule) : une valeur impossible (sous 2 W, sous la puce, au-dessus de 100 W)
     // n'est jamais montrée.
     function onPsys(now, psysText, puceText) {
         const dt = (now - lastT) * 1000
@@ -345,12 +345,13 @@ Contenu {
     readonly property color dim: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.35)
     readonly property color discret: Kirigami.Theme.disabledTextColor  // remises à zéro et notes : plus sombre que les titres
     readonly property real secondary: 0.7       // opacité des textes secondaires du tableau
-    // Rien d'écrit en dur : les dessins prennent la couleur du thème (rouge, bleu, blanc ou violet),
+    // Rien d'écrit en dur (règle du 23/12) : les dessins prennent la couleur du thème (rouge, bleu, blanc ou violet),
     // comme les chiffres posés à côté d'une icône dans la barre ; le blanc du texte reste pour les cartes et l'intérieur
     // des anneaux. Les alertes gardent les leurs.
     readonly property color dessin: Kirigami.Theme.highlightColor
     readonly property color texte: Kirigami.Theme.textColor
     readonly property color track: Qt.alpha(dessin, 0.25)
+    // « l'heure aussi » à la couleur du thème (23/12)
     readonly property color heure: Kirigami.Theme.highlightColor
     onHeureChanged: peindreHorloge()
     function level(v) {
@@ -359,7 +360,7 @@ Contenu {
              : v >= 50 ? Kirigami.Theme.neutralTextColor
              : dessin
     }
-    // Watts et températures : vert en bas, jaune au milieu, rouge seulement en haut, quel que soit le
+    // Watts et températures (ses mots du 23/12) : vert en bas, jaune au milieu, rouge seulement en haut, quel que soit le
     // capteur. Couleurs fixes : dans le thème rouge, le « vert » de Plasma est rose et son rouge d'alerte est celui du
     // thème. Seuils des températures : contents/code/sensors.sh, un couple par capteur ; watts : ici.
     readonly property color vert: "#2ecc71"
@@ -515,6 +516,20 @@ Contenu {
             if (mouse.button === Qt.MiddleButton) { root.sourceSuivante(); return }
         }
 
+        // Trait « carte ouverte » de Plasma (CompactApplet.qml) : il couvre tout le widget. Ici il s'arrête aux
+        // compteurs, sans le capot ni la flèche.
+        readonly property Item trait: {
+            let p = parent
+            while (p && p.objectName !== "org.kde.desktop-CompactApplet") p = p.parent
+            return p?.expandedFeedback ?? null
+        }
+        Binding {
+            target: compact.trait?.anchors ?? null
+            property: "rightMargin"
+            value: compact.width - row.x - mesures.x - mesures.width
+            when: compact.trait !== null && compact.unfolded
+        }
+
         // Les watts et la température changent souvent : largeur réservée au plus juste
         // (« 8,8 W » ou « 88 W », « 88 °C »), pour que la barre ne bouge pas à chaque mesure.
         TextMetrics {
@@ -591,6 +606,7 @@ Contenu {
 
             // 5 h et 7 j : leur clic tombe sur le clic général (actualiser l'usage Claude).
             RowLayout {
+                id: mesures
                 visible: compact.unfolded
                 Layout.fillHeight: true
                 spacing: row.spacing
